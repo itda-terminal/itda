@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="384" height="256" viewBox="0 0 192 128" fill="none">
+  <title>Itda</title>
+  <desc>Two rounded terminal frames joined by a continuous bridge.</desc>
+  <path d="M77 92H44C31.85 92 22 82.15 22 70V58C22 45.85 31.85 36 44 36H70C82.15 36 92 45.85 92 58V60C92 64.42 95.58 68 100 68V70C100 82.15 109.85 92 122 92H148C160.15 92 170 82.15 170 70V58C170 45.85 160.15 36 148 36H115" stroke="#367BF5" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

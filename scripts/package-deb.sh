@@ -64,7 +64,7 @@ package_root="$staging/debian/itda"
 install -Dm755 "$binary" "$package_root/usr/bin/itda"
 install -Dm644 packaging/itda.desktop "$package_root/usr/share/applications/itda.desktop"
 install -Dm644 README.md "$package_root/usr/share/doc/itda/README.md"
-install -Dm644 docs/usage.md "$package_root/usr/share/doc/itda/docs/usage.md"
+cp -R docs "$package_root/usr/share/doc/itda/"
 mkdir -p -- "$staging/debian" "$package_root/DEBIAN"
 
 # dpkg-shlibdeps derives runtime package names and minimum versions from ELF symbols.
