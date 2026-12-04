@@ -13,29 +13,29 @@ pub struct SidePreview {
     allocation: Cell<(i32, i32)>,
 }
 
-fn expanded_width(total: i32, video_height: i32, aspect: f64, normal: i32) -> i32 {
+fn expanded_width(total: i32, content_height: i32, aspect: f64, normal: i32) -> i32 {
     let aspect = if aspect.is_finite() && aspect > 0. {
         aspect
     } else {
         16. / 9.
     };
     // Keep a useful strip of the terminal visible. Very narrow windows remain
-    // usable, and a portrait video never shrinks the normal preview on expand.
+    // usable, and portrait media never shrinks the normal preview on expand.
     let remaining = (total / 5).clamp(120, 280);
     let maximum = (total - remaining).max(1);
-    ((video_height.max(1) as f64 * aspect).round() as i32)
+    ((content_height.max(1) as f64 * aspect).round() as i32)
         .max(normal)
         .clamp(1, maximum)
 }
 
 impl SidePreview {
-    pub fn expand(&self, aspect: f64, video_height: i32) {
+    pub fn expand(&self, aspect: f64, content_height: i32) {
         if self.expanded.replace(true) {
             return;
         }
         self.aspect.set(aspect);
         self.chrome_height
-            .set((self.widget.allocated_height() - video_height).max(0));
+            .set((self.widget.allocated_height() - content_height).max(0));
         self.apply();
     }
     pub fn restore(&self) {
