@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Itda
+Name[ko]=잇다
+GenericName=SSH Terminal
+Comment=Remote terminals, file previews and GPU status
+Exec=itda
+TryExec=itda
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=ssh;sftp;terminal;remote;gpu;
+StartupNotify=true
+StartupWMClass=itda

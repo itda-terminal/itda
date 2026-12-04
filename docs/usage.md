@@ -1,0 +1,66 @@
+# Itda user guide
+
+[Back to the README](../README.md)
+
+## Included behavior
+
+- Discover SSH aliases, including `Include` files; add, edit and remove saved connections. Saved hosts remain in `$XDG_CONFIG_HOME/ssh-deck/hosts.json` (default: `~/.config/ssh-deck/hosts.json`), so existing connections are preserved. SSH configuration files are not modified.
+- Authenticate using OpenSSH in the embedded terminal. Nested terminal splits reuse the authenticated control connection; each split runs an independent shell. Maximize, restore, resize and close panes.
+- Terminator colors and system monospace font; compact light interface and native GTK window controls. Opening a host hides the connections sidebar. Remote file browsing stays in the Files & Preview tab.
+- NVIDIA GPU model, utilization, VRAM and compute mode in the active workspace's header. Detail popover and five-second polling. Low load does not verify CUDA permission or scheduler availability.
+- Remote SFTP browsing, hidden files, images, video playback with seeking, read-only text with source-line highlighting, and a close-preview button.
+- Download any regular file with progress, cancellation and atomic replacement. A failed transfer preserves an existing destination file.
+- Click terminal file references, OSC 8 file hyperlinks and Codex Markdown links to open a resizable preview **beside the terminal**, without changing tabs or replacing terminal panes. Its parent folder is loaded in the file browser in the background. Relative paths use OSC 7, or ask for a remote base folder. Drag selection, double-click selection and Shift-click remain available.
+- Click a loopback HTTP(S) URL to forward its remote port over the existing SSH connection and open it in your local browser. Manage forwarded ports with **Ports**: enter a port or full URL, reopen, copy the local URL, or stop forwarding. Viser, Jupyter and TensorBoard can use this workflow.
+- Run Codex button: types `codex` and Enter into the active terminal. Use it at a shell prompt. Codex must already be installed on the remote machine.
+
+If an MP4 reports a missing GStreamer plugin, install the codecs on the **local computer running Itda**. Preview files are downloaded and decoded locally; installing codecs on the SSH server does not fix local playback. MP4 is a container, so its required decoder depends on the video/audio streams inside it. On Ubuntu / Debian, the recommended H.264/AAC playback packages are:
+
+```bash
+sudo apt update
+sudo apt install gstreamer1.0-libav gstreamer1.0-plugins-bad
+cd itda
+./run.sh
+```
+
+Close the existing app before restarting, then reopen the video. This fixes missing installed plugins for the existing binary without a Rust rebuild. `libav` supplies software decoders; `plugins-bad` supplies additional parsers such as `h264parse`. For read-only codec diagnostics, use `gst-inspect-1.0 gtksink`, `gst-inspect-1.0 h264parse`, `gst-inspect-1.0 avdec_h264`, and `gst-inspect-1.0 avdec_aac` (install `gstreamer1.0-tools` if needed).
+
+The preview panel is shared by the Terminal and Files & Preview views. It starts hidden, opens on the right when a file is opened, and remembers its divider width within the workspace. Its Save icon downloads the **previewed file**, even if a different row is selected in the file browser. Download progress and cancellation are available in the panel. Close it with **×** to stop playback, cancel pending preview loading, remove the temporary preview cache, and return the full width to the terminal or file browser. Ordinary downloads continue. Switching between Terminal and Files keeps a visible video playing; switching workspaces pauses it.
+
+**Double-click the playing video** to expand the preview to a width calculated from the video's display aspect ratio and the available height. A strip of the terminal remains visible, and the video retains its aspect ratio. Double-click again to restore the normal split width (420 pixels initially, or the width you set by dragging the divider). The expand/restore icon in the preview header does the same thing. Playback position, pause state, and terminal sessions are preserved. While expanded, resizing the application refits the preview; closing it or opening another file restores the normal size. Portrait videos that already fill the available height may not become larger.
+
+Folder links load their contents in Files & Preview and show a notice in the side panel; they also leave the current tab unchanged.
+
+## Remote web visualization
+
+1. Connect to a host and start Viser in that workspace's terminal as usual.
+2. Click the URL printed by Viser, for example `http://localhost:8080` or `http://0.0.0.0:8080`. Right-click → **Forward port and open in browser** also works. Use the actual port printed by the server, which may differ from the requested port.
+3. Itda allocates an available local port and opens your desktop's default browser at `http://127.0.0.1:<allocated-port>/`. The port number is shown in **Ports**. URL paths, query strings (including Jupyter tokens), and fragments are preserved.
+4. If there is no clickable URL, open **Ports**, enter `8080` or the full loopback URL, and press **Open**. **Copy URL** is also available if automatic browser launch is unavailable.
+
+Forwarding uses the authenticated workspace's OpenSSH control connection, including its existing jump-host route. No additional authentication or remote helper installation is required. Reopening the same remote endpoint reuses its local port; different workspaces and endpoints receive independent ports. Application-managed listeners bind only to `127.0.0.1` on your local computer. HTTP and WebSocket traffic both pass through the TCP tunnel. The visualization runs in the external local browser, not in the file preview panel.
+
+Recognized hosts are `localhost`, `127.0.0.1`, `0.0.0.0`, `[::1]`, and `[::]`. IPv4 wildcard and localhost URLs target remote `127.0.0.1`; IPv6 wildcard URLs target remote `::1`. Other hosts and URI schemes are excluded. Plain port numbers use HTTP. HTTPS retains certificate validation; the certificate must be valid for the rewritten loopback URL. Apps that redirect to a fixed remote URL or hardcode their WebSocket origin may need their own base-URL configuration.
+
+**Stop** removes the listener for new connections. An existing HTTP keep-alive or WebSocket connection can continue until the browser tab closes. Closing the workspace closes its SSH master and the remaining forwarded connections. A failed cleanup stays visible as **Cleanup pending** so it can be retried or resolved by closing the workspace. Closing the Ports popover or switching workspace tabs does not stop forwarding.
+
+The SSH server must allow TCP forwarding, and the web server must be reachable on the connected host's loopback interface. A Viser process inside a container or a second SSH hop needs its port exposed to that host first. Forward setup confirms the local listener, not application readiness: if the browser reports a connection failure, check the remote program and its actual port. The app does not open a new unauthenticated SSH connection when the existing master is unavailable.
+
+| Action | Shortcut |
+| --- | --- |
+| Split left / right | Ctrl+Shift+E |
+| Split top / bottom | Ctrl+Shift+O |
+| Maximize / restore pane | Ctrl+Shift+X (Z also works) |
+| Close pane | Ctrl+Shift+W |
+| Next / previous pane | Ctrl+Tab / Ctrl+Shift+Tab |
+| Toggle Terminal / Files & Preview | Ctrl+Shift+F |
+| New workspace for the same host | Ctrl+Shift+T |
+| Toggle connections | Ctrl+Shift+B |
+| Refresh files | F5 |
+| Fullscreen | F11 |
+| Copy / paste | Ctrl+Shift+C / Ctrl+Shift+V |
+| Font zoom / reset | Ctrl++ / Ctrl+- / Ctrl+0 |
+
+Remote filenames are SFTP protocol strings, never shell commands. Each background operation has cancellation and bounded I/O waits. Preview generations discard late results after a new selection or close. Widget reparenting preserves VTE terminals and their PTYs. Closing a workspace cancels work, stops playback and closes its OpenSSH master.
+
+Preview limits: images 32 MiB / 80 megapixels, videos 512 MiB, text 2 MiB. Previews download the whole file before displaying it. GIFs are static. HTML, SVG and notebooks display as source text. Unsupported preview types remain downloadable. AMD/Intel telemetry, uploads, remote editing, directory downloads and session restoration are outside the current scope.

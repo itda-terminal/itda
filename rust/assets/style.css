@@ -1,0 +1,207 @@
+/* Compact, macOS-inspired chrome. Terminal colors and fonts are set in VTE. */
+@define-color bg #f5f5f7;
+@define-color panel #eeeef1;
+@define-color surface #ffffff;
+@define-color raised #fafafc;
+@define-color border #d5d5db;
+@define-color ink #1d1d1f;
+@define-color muted #68686e;
+@define-color accent #0069d9;
+@define-color selected #dceaff;
+
+window {
+    background: @bg;
+    color: @ink;
+    font-family: "Inter", "Noto Sans", "Cantarell", sans-serif;
+    font-size: 13px;
+}
+headerbar {
+    background: linear-gradient(to bottom, #f8f8fa, #ededf0);
+    border-bottom: 1px solid @border;
+    box-shadow: none;
+    padding: 2px 6px;
+    min-height: 30px;
+}
+headerbar .title { color: @ink; font-size: 13px; font-weight: 600; }
+headerbar .subtitle { color: @muted; }
+label { color: inherit; }
+
+.sidebar { background: @panel; border-right: 1px solid @border; }
+.sidebar list, .sidebar row { background: transparent; }
+.sidebar row { margin: 2px 6px; padding: 1px 2px; border-radius: 7px; }
+.sidebar row:hover { background: #e2e2e7; }
+.sidebar row:selected { background: @selected; color: #174e93; }
+.sidebar row:selected .muted { color: #456285; }
+.sidebar row image { color: @muted; }
+.sidebar row:selected image { color: @accent; }
+.eyebrow { color: @muted; font-size: 11px; font-weight: 600; letter-spacing: 0; }
+.muted { color: @muted; font-size: 11px; }
+.host-title { font-weight: 600; }
+.hero { font-size: 27px; font-weight: 600; letter-spacing: -0.5px; }
+.hero-symbol {
+    color: #f5f5f7;
+    background: linear-gradient(to bottom, #343438, #1d1d1f);
+    border: 1px solid #49494e;
+    border-radius: 16px;
+    box-shadow: 0 3px 8px alpha(#000000, 0.12);
+    padding: 10px 12px;
+    min-width: 44px;
+    min-height: 44px;
+    font-size: 30px;
+    font-family: monospace;
+}
+.status { color: @muted; font-size: 11px; }
+.error { color: #bb3028; }
+
+.toolbar { background: @bg; padding: 2px 4px; border-bottom: 1px solid @border; }
+button:not(.titlebutton) {
+    background: linear-gradient(to bottom, @surface, #f8f8fa);
+    color: @ink;
+    border: 1px solid @border;
+    border-radius: 6px;
+    box-shadow: 0 1px 1px alpha(#000000, 0.04);
+    text-shadow: none;
+    padding: 3px 9px;
+    min-height: 22px;
+    font-weight: 500;
+}
+button:not(.titlebutton):hover { background: #eaeaee; border-color: #bfbfc6; }
+button:not(.titlebutton):active { background: #dcdce2; box-shadow: inset 0 1px 2px alpha(#000000, 0.08); }
+button:not(.titlebutton):checked { background: @selected; color: #174e93; border-color: #b7cfee; }
+button:not(.titlebutton):focus { outline-color: @accent; outline-width: 1px; outline-offset: 1px; }
+.toolbar button, headerbar button:not(.titlebutton) { padding: 2px 7px; min-height: 22px; }
+button.suggested-action { background: @accent; color: #ffffff; border-color: #005fc5; }
+button.suggested-action:hover { background: #005fc5; border-color: #0054b0; }
+button.suggested-action:active { background: #0054b0; }
+button.flat { background: transparent; border-color: transparent; box-shadow: none; padding: 2px 4px; }
+button.flat:hover { background: alpha(#000000, 0.06); border-color: transparent; }
+button.destructive-action { background: #fff0ef; color: #bb3028; border-color: #ebc7c4; }
+button.destructive-action:hover { background: #ffe3e0; }
+button:not(.titlebutton):disabled {
+    background: #f1f1f4;
+    color: #909097;
+    border-color: #dfdfe4;
+    box-shadow: none;
+}
+
+/* A native stack switcher, styled as a compact segmented control. */
+.segmented {
+    background: #e4e4e9;
+    border: 1px solid #dcdce2;
+    border-radius: 7px;
+    padding: 2px;
+}
+.segmented button {
+    background: transparent;
+    color: #515157;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    box-shadow: none;
+    margin: 0;
+    padding: 1px 9px;
+    min-height: 18px;
+}
+.segmented button:hover { background: alpha(#ffffff, 0.5); border-color: transparent; }
+.segmented button:checked {
+    background: @surface;
+    color: @ink;
+    border-color: alpha(#000000, 0.06);
+    box-shadow: 0 1px 3px alpha(#000000, 0.12);
+    font-weight: 600;
+}
+
+entry {
+    background: @surface;
+    color: @ink;
+    border: 1px solid @border;
+    border-radius: 7px;
+    box-shadow: inset 0 1px 1px alpha(#000000, 0.025);
+    padding: 3px 8px;
+    min-height: 22px;
+    caret-color: @accent;
+}
+entry:focus { border-color: @accent; box-shadow: 0 0 0 2px alpha(@accent, 0.18); }
+entry image { color: @muted; }
+entry:disabled { background: @panel; color: #909097; }
+entry selection, textview selection { background: @selected; color: @ink; }
+
+notebook { background: @bg; }
+notebook > header { background: #e8e8ec; border-bottom: 1px solid @border; padding: 2px 3px; }
+notebook > header tabs > tab {
+    padding: 1px 6px;
+    margin: 0 2px;
+    min-height: 20px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    color: @muted;
+    box-shadow: none;
+}
+notebook > header tabs > tab:hover { background: alpha(#ffffff, 0.5); }
+notebook > header tabs > tab:checked {
+    background: @surface;
+    color: @ink;
+    border-color: alpha(#000000, 0.06);
+    box-shadow: 0 1px 2px alpha(#000000, 0.07);
+}
+notebook > header button.flat { min-height: 16px; min-width: 16px; padding: 1px; }
+
+.files { background: @surface; }
+.files .toolbar { background: @raised; }
+.preview { background: @bg; border: none; border-radius: 0; padding: 0; }
+.preview-header { background: @raised; border-bottom: 1px solid @border; padding: 2px 8px; min-height: 26px; }
+.preview-header button.flat { padding: 1px 3px; min-height: 20px; min-width: 20px; }
+.preview-body { padding: 8px; }
+.file-split > separator { padding: 0; margin: 0; border: none; min-width: 2px; min-height: 2px; }
+treeview { background: @surface; color: @ink; }
+treeview:selected { background: @selected; color: #174e93; }
+.file-list header button {
+    background: @raised;
+    color: @muted;
+    border: none;
+    border-bottom: 1px solid @border;
+    border-radius: 0;
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    min-height: 26px;
+}
+.file-list header button:hover { background: @panel; border-color: @border; }
+treeview.view { padding: 4px; }
+textview text, textview { background: @surface; color: @ink; }
+scrolledwindow { border: none; }
+paned > separator { background: @border; min-width: 2px; min-height: 2px; }
+scrollbar { background: transparent; }
+scrollbar slider { background: #b6b6bd; min-width: 6px; min-height: 6px; border-radius: 6px; }
+scrollbar slider:hover { background: #8e8e96; }
+progressbar trough { background: #e4e4e9; border: none; min-height: 5px; border-radius: 3px; }
+progressbar progress { background: @accent; border: none; border-radius: 3px; }
+scale trough { background: #dfdfe5; border: none; min-height: 4px; border-radius: 3px; }
+scale highlight { background: @accent; border-radius: 3px; }
+scale slider { background: @surface; border: 1px solid @border; box-shadow: 0 1px 3px alpha(#000000, 0.12); }
+
+popover, menu {
+    background: #fafafc;
+    color: @ink;
+    border: 1px solid @border;
+    border-radius: 10px;
+}
+menu { padding: 4px; }
+menuitem { padding: 5px 8px; border-radius: 5px; }
+menuitem:hover { background: @accent; color: #ffffff; }
+menuitem:disabled { color: #909097; }
+tooltip { background: #3a3a3e; color: #ffffff; border: 1px solid #48484e; border-radius: 6px; }
+button.gpu-indicator { background: #e9edf3; border-color: #d1d7e1; color: #344a67; border-radius: 8px; }
+button.gpu-indicator:checked { background: @selected; color: #174e93; }
+.gpu-card { background: @surface; border: 1px solid #dfdfe5; border-radius: 10px; padding: 10px; }
+.gpu-low { color: #20783d; font-size: 11px; }
+.gpu-busy { color: #8b5900; font-size: 11px; }
+.gpu-blocked { color: #bb3028; font-size: 11px; }
+.gpu-unknown { color: @muted; font-size: 11px; }
+
+/* Preserve the Terminator-style terminal against the lighter surrounding UI. */
+.terminal-pane { background: #000000; padding: 2px; border: 1px solid transparent; }
+.terminal-pane.active-pane { border-color: #c80003; }
+.terminal-pane scrollbar { background: #000000; }
+.terminal-pane scrollbar slider { background: #555753; }
+.terminal-pane scrollbar slider:hover { background: #747770; }
