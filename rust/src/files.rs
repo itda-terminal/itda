@@ -783,10 +783,14 @@ pub(crate) mod tests {
         if let Some(directory) = std::env::var_os("ITDA_UI_SCREENSHOTS") {
             let directory = std::path::PathBuf::from(directory);
             std::fs::create_dir_all(&directory).unwrap();
-            window
-                .window()
-                .unwrap()
-                .pixbuf(0, 0, window.allocated_width(), window.allocated_height())
+            // Render GTK's current widget tree; an Xvfb window buffer can lag after dialogs.
+            let width = window.allocated_width();
+            let height = window.allocated_height();
+            let surface =
+                gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, width, height)
+                    .unwrap();
+            window.draw(&gtk::cairo::Context::new(&surface).unwrap());
+            gdk::pixbuf_get_from_surface(&surface, 0, 0, width, height)
                 .unwrap()
                 .savev(directory.join(name), "png", &[])
                 .unwrap();
