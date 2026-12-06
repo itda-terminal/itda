@@ -33,9 +33,12 @@ jobs:
       - name: Install native dependencies
         run: |
           sudo apt-get update
+          # LLVM's versioned unwind headers conflict with GStreamer's libunwind-dev.
+          # https://github.com/actions/runner-images/issues/9546
+          sudo apt-get remove -y 'libunwind-*-dev'
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libgtk-3-dev libvte-2.91-dev \
-            libgstreamer1.0-dev gstreamer1.0-gtk3 gstreamer1.0-plugins-base \
+            libunwind-dev libgstreamer1.0-dev gstreamer1.0-gtk3 gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav \
             openssh-client python3 python3-paramiko dpkg-dev desktop-file-utils \
             xvfb xauth dbus-x11
