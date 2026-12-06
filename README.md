@@ -8,6 +8,11 @@
 <p align="center">SSH terminals. Remote files. GPU status. One native Linux workspace.</p>
 
 <p align="center">
+  <a href="https://github.com/itda-terminal/itda/actions/workflows/ci.yml"><img src="https://github.com/itda-terminal/itda/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/itda-terminal/itda/releases">Download</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/usage.md">User guide</a> ·
   <a href="docs/development.md">Development</a> ·
@@ -34,6 +39,19 @@ Written in **Rust**, with GTK 3, VTE, OpenSSH, and GStreamer. Authentication sta
 
 Run Itda on your **local Linux desktop** with a graphical session. The current build has been checked on **Ubuntu 22.04 amd64**.
 
+### Install the Debian package
+
+Download the `.deb` and its `.sha256` file from [GitHub Releases](https://github.com/itda-terminal/itda/releases). From the directory containing both files, for version 0.1.0:
+
+```bash
+sha256sum -c itda_0.1.0_amd64.deb.sha256
+sudo apt install ./itda_0.1.0_amd64.deb
+```
+
+Launch **Itda** (**잇다**) from your application menu, or run `itda`. The installer includes the runtime dependency declarations; you do not need Rust or a shell launcher to use the installed app. Packages currently target Ubuntu 22.04 amd64.
+
+### Build from source
+
 You need **Rust 1.92+** and Cargo ([install with rustup](https://rust-lang.org/tools/install/)), plus native development libraries. On Ubuntu / Debian:
 
 ```bash
@@ -56,7 +74,7 @@ After the first build, launch with `./run.sh`. The remote host needs an SSH serv
 ./run.sh --ssh-config /path/to/ssh_config
 ```
 
-Prefer a local `.deb`? See [building a Debian package](docs/development.md#build-a-debian-package). Prebuilt binary releases are not published yet.
+To build your own `.deb`, see [building a Debian package](docs/development.md#build-a-debian-package).
 
 ## Your first connection
 
@@ -81,6 +99,8 @@ Itda reads your SSH configuration without modifying it. Existing connections kee
 ## Development
 
 The application lives in [`rust/`](rust/). Build instructions, test commands, package creation, and the limits of automated validation are in the [development guide](docs/development.md).
+
+GitHub Actions runs formatting, Clippy, tests, a GTK check under Xvfb, and package installation checks on branch pushes and pull requests. Numeric version tags publish a verified installer to Releases; see [CI and releases](docs/development.md#ci-and-releases).
 
 Bug reports are welcome in [Issues](https://github.com/itda-terminal/itda/issues). Include your Linux distribution, Itda version, and steps to reproduce; remove hostnames, tokens, and other private connection details before sharing logs.
 

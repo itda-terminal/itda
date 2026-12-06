@@ -48,11 +48,11 @@ One additional GTK test requires a graphical desktop and is ignored by default:
 cargo test --locked --manifest-path rust/Cargo.toml --bin itda -- --ignored --test-threads=1
 ```
 
-That test could not initialize GTK in the automated validation environment. Real SSH authentication, mouse interaction, video playback, remote GPU readings, and browser/WebSocket forwarding still require desktop validation. Forward lifecycle tests use a simulated backend rather than a live tunnel.
+The local sandbox cannot initialize GTK; CI supplies a virtual X11 display with Xvfb and runs this test there. Real SSH authentication, mouse interaction, video playback, remote GPU readings, and browser/WebSocket forwarding still require desktop validation. Forward lifecycle tests use a simulated backend rather than a live tunnel.
 
 ## Build a Debian package
 
-The packaging script creates a local `.deb` and checksum. Prebuilt binary releases are not published yet.
+The packaging script creates a local `.deb` and checksum. Published installers are available from [GitHub Releases](https://github.com/itda-terminal/itda/releases).
 
 From the repository root:
 
@@ -71,3 +71,21 @@ itda
 ```
 
 The application menu shows **Itda** (**잇다** in Korean). Packages target the build machine's architecture and native libraries. Packaging has been checked on Ubuntu 22.04 amd64 through extraction, CLI checks, and an installation simulation; installation on other distributions has not been validated. The notice collector reads the native dependency graph from Cargo.lock and copies the active toolchain's standard-library notices. These notices do not select a license for Itda itself.
+
+## CI and releases
+
+Two workflows run on GitHub-hosted Ubuntu 22.04 amd64 runners. CI pins Rust 1.100.1, and external actions are pinned to commit SHAs.
+
+- **CI** (`.github/workflows/ci.yml`) runs on branch pushes, pull requests, and manual dispatch. It checks formatting and Clippy, runs unit/SFTP tests and the otherwise-ignored GTK test under Xvfb, builds the release executable and `.deb`, verifies the checksum, and installs the package on the temporary runner. Successful runs retain the installer as an Actions artifact for seven days.
+- **Release** (`.github/workflows/release.yml`) runs on `v*` tag pushes. It accepts numeric `vMAJOR.MINOR.PATCH` tags that match `rust/Cargo.toml` and point to a commit on `main`. It calls the same CI workflow and publishes only the package produced by that successful run. `0.x` versions are marked as GitHub prereleases. Existing releases are never overwritten by a rerun.
+
+Build jobs have read-only repository access. Only the final publish job has `contents: write`, using the built-in `GITHUB_TOKEN`; no personal access token or extra repository secret is required. Pull requests cannot trigger the publish job.
+
+To ship the next version, update `version` in `rust/Cargo.toml` and refresh `rust/Cargo.lock` with Cargo. Commit and push those changes to `main`, and wait for CI to pass. Then create and push the matching tag, for example:
+
+```bash
+git tag -a v0.1.1 -m "Itda 0.1.1"
+git push origin v0.1.1
+```
+
+The example assumes the committed package version is already `0.1.1`. Do not reuse or move an existing release tag. The tag workflow repeats validation before uploading the `.deb` and checksum to GitHub Releases. CI artifacts from branch/PR builds are test downloads; only a tag publishes a release.
