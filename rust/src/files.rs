@@ -822,6 +822,17 @@ pub(crate) mod tests {
         window.set_default_size(240, 460);
         let session = Session::new(Host::new("UI fixture", "itda-ui-test.invalid")).unwrap();
         let files = Files::new(&window, session);
+        let preview_cancel = files
+            .preview_download
+            .parent()
+            .unwrap()
+            .downcast::<gtk::Box>()
+            .unwrap()
+            .children()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().as_deref() == Some("Cancel"))
+            .unwrap();
         window.add(&files.preview_panel);
         window.show_all();
         files.preview_panel.show();
@@ -876,7 +887,7 @@ pub(crate) mod tests {
         files.poll();
         settle();
         assert!(files.preview_download.is_mapped() && files.preview_download.is_sensitive());
-        assert!(!files.cancel.is_visible());
+        assert!(!files.cancel.get_visible() && !preview_cancel.is_mapped());
         assert!(
             window.allocated_width() <= 242,
             "Actions must fit the 240px panel"
@@ -900,8 +911,10 @@ pub(crate) mod tests {
         assert!(files.download_status.text().contains(&previewed.name));
         assert_eq!(files.progress.fraction(), 0.5);
         assert!(!files.download.is_sensitive() && !files.preview_download.is_sensitive());
-        assert!(files.cancel.is_visible());
+        // The list toolbar is not mounted in this preview-only fixture.
+        assert!(files.cancel.get_visible());
         settle();
+        assert!(preview_cancel.is_mapped());
         assert!(
             window.allocated_width() <= 242,
             "Cancel must fit beside Download"
@@ -911,7 +924,7 @@ pub(crate) mod tests {
             .tree
             .selection()
             .select_path(&gtk::TreePath::from_indicesv(&[2]));
-        files.cancel.emit_clicked();
+        preview_cancel.emit_clicked();
         assert!(job.check().is_err());
         files
             .send
@@ -923,7 +936,8 @@ pub(crate) mod tests {
             "Folders must stay disabled after a transfer"
         );
         assert!(files.preview_download.is_sensitive());
-        assert!(!files.cancel.is_visible() && !files.progress.is_visible());
+        assert!(!files.cancel.get_visible() && !files.progress.get_visible());
+        assert!(!preview_cancel.is_mapped());
         files
             .tree
             .selection()
