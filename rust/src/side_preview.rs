@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     #[ignore = "Requires a graphical GTK display; run with --ignored --test-threads=1"]
-    fn preview_toggles_without_replacing_terminal_and_keeps_divider_width() {
+    fn desktop_preview_and_download_workflows() {
         gtk::init().expect("Run this test from a graphical desktop session");
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.set_default_size(1100, 650);
@@ -199,6 +199,8 @@ mod tests {
         assert_eq!(panes.child1(), Some(terminal.clone().upcast()));
         assert_eq!(terminal.children().len(), 1);
         window.close();
+        // All GTK checks share this thread: GTK cannot be initialized on another test thread.
+        crate::files::tests::download_actions_follow_their_file_and_fit_a_narrow_preview();
     }
 
     #[test]

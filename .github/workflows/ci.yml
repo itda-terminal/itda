@@ -76,10 +76,20 @@ jobs:
         env:
           GDK_BACKEND: x11
           NO_AT_BRIDGE: "1"
+          ITDA_UI_SCREENSHOTS: ${{ runner.temp }}/itda-ui
         run: |
           xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- \
             cargo test --locked --offline --manifest-path rust/Cargo.toml \
             --bin itda -- --ignored --test-threads=1
+
+      - name: Upload GTK layout screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: itda-ui-preview
+          path: ${{ runner.temp }}/itda-ui/*.png
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Build the release executable and Debian package
         run: ./scripts/package-deb.sh --offline

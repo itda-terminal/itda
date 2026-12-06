@@ -31,6 +31,8 @@ pub struct Files {
     tree: gtk::TreeView,
     store: gtk::ListStore,
     status: gtk::Label,
+    download_status: gtk::Label,
+    download_name: RefCell<String>,
     progress: gtk::ProgressBar,
     download: gtk::Button,
     cancel: gtk::Button,
@@ -67,10 +69,15 @@ impl Files {
         path.set_text("~");
         path.set_hexpand(true);
         path.set_tooltip_text(Some("Remote path · Enter to open"));
-        let download = gtk::Button::with_label("Download");
-        download.set_sensitive(false);
+        let download = download_button();
         let cancel = gtk::Button::with_label("Cancel");
+        cancel.set_tooltip_text(Some("Cancel the current download"));
+        cancel.set_no_show_all(true);
         cancel.set_sensitive(false);
+        cancel
+            .bind_property("sensitive", &cancel, "visible")
+            .sync_create()
+            .build();
         toolbar.pack_start(&up, false, false, 0);
         toolbar.pack_start(&refresh, false, false, 0);
         toolbar.pack_start(&path, true, true, 0);
@@ -109,15 +116,26 @@ impl Files {
         let preview_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         preview_panel.set_size_request(240, -1);
         preview_panel.pack_start(&preview.root, true, true, 0);
-        let preview_download =
-            gtk::Button::from_icon_name(Some("document-save-symbolic"), gtk::IconSize::Menu);
-        preview_download.style_context().add_class("flat");
-        preview_download.set_tooltip_text(Some("Download the previewed file"));
-        preview_download.set_sensitive(false);
-        preview.header.pack_end(&preview_download, false, false, 0);
-        let preview_cancel = gtk::Button::with_label("Cancel download");
+        // Keep the file action below its title, outside the compact zoom/close header.
+        let actions = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        actions.style_context().add_class("download-actions");
+        let action_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let preview_download = download_button();
+        preview_download
+            .style_context()
+            .add_class("suggested-action");
+        action_row.pack_start(&preview_download, true, true, 0);
+        let preview_cancel = gtk::Button::with_label("Cancel");
+        preview_cancel.set_tooltip_text(Some("Cancel the current download"));
         preview_cancel.set_no_show_all(true);
-        preview.header.pack_end(&preview_cancel, false, false, 0);
+        action_row.pack_end(&preview_cancel, false, false, 0);
+        actions.pack_start(&action_row, false, false, 0);
+        let download_hint = gtk::Label::new(Some("Save to this computer"));
+        download_hint.style_context().add_class("status");
+        download_hint.set_xalign(0.);
+        actions.pack_start(&download_hint, false, false, 0);
+        preview.root.pack_start(&actions, false, false, 0);
+        preview.root.reorder_child(&actions, 1);
         let group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
         group.add_widget(&preview.header);
         for column in tree.columns() {
@@ -132,7 +150,13 @@ impl Files {
         let progress = gtk::ProgressBar::new();
         progress.set_no_show_all(true);
         progress.hide();
+        let download_status = gtk::Label::new(None);
+        download_status.set_xalign(0.);
+        download_status.set_ellipsize(pango::EllipsizeMode::Middle);
+        download_status.style_context().add_class("status");
+        download_status.set_no_show_all(true);
         let preview_status = gtk::Label::new(None);
+        preview_status.set_no_show_all(true);
         preview_status.set_xalign(0.);
         preview_status.set_ellipsize(pango::EllipsizeMode::Middle);
         preview_status.style_context().add_class("status");
@@ -140,8 +164,16 @@ impl Files {
         preview_progress.set_no_show_all(true);
         preview_panel.pack_end(&preview_status, false, false, 3);
         preview_panel.pack_end(&preview_progress, false, false, 0);
-        status
+        download_status
             .bind_property("label", &preview_status, "label")
+            .sync_create()
+            .build();
+        download_status
+            .bind_property("tooltip-text", &preview_status, "tooltip-text")
+            .sync_create()
+            .build();
+        download_status
+            .bind_property("visible", &preview_status, "visible")
             .sync_create()
             .build();
         progress
@@ -169,6 +201,7 @@ impl Files {
         root.pack_start(&scroll, true, true, 0);
         root.pack_end(&status, false, false, 3);
         root.pack_end(&progress, false, false, 0);
+        root.pack_end(&download_status, false, false, 3);
         let (send, recv) = mpsc::channel();
         let f = Rc::new(Self {
             root,
@@ -181,6 +214,8 @@ impl Files {
             tree,
             store,
             status,
+            download_status,
+            download_name: RefCell::new(String::new()),
             progress,
             download,
             cancel,
@@ -257,12 +292,11 @@ impl Files {
                 if let Some((model, iter)) = selection.selected() {
                     let index = model.value(&iter, 2).get::<u32>().unwrap_or(u32::MAX) as usize;
                     let file = f.entries.borrow().get(index).cloned();
-                    f.download.set_sensitive(
-                        file.as_ref().is_some_and(|f| !f.attrs.is_dir())
-                            && f.download_job.borrow().is_none(),
-                    );
                     f.selected.replace(file);
+                } else {
+                    f.selected.borrow_mut().take();
                 }
+                f.update_download_actions();
             }
         });
         let weak = Rc::downgrade(&f);
@@ -280,7 +314,7 @@ impl Files {
         let weak = Rc::downgrade(&f);
         f.preview_download.connect_clicked(move |_| {
             if let Some(f) = weak.upgrade() {
-                // Browsing another row must not change what the preview's Save button downloads.
+                // Browsing another row must not change the preview's download target.
                 let file = f.preview_file.borrow().clone();
                 if let Some(file) = file {
                     f.download_file(file);
@@ -299,7 +333,7 @@ impl Files {
                 && let Some(job) = f.download_job.borrow().as_ref()
             {
                 job.cancel();
-                f.status.set_text("Cancelling download…");
+                f.set_download_status(&format!("Cancelling {}…", f.download_name.borrow()));
             }
         });
         let weak = Rc::downgrade(&f);
@@ -313,6 +347,7 @@ impl Files {
             f.poll();
             glib::ControlFlow::Continue
         });
+        f.update_download_actions();
         f
     }
     fn file_at(&self, path: &gtk::TreePath) -> Option<RemoteFile> {
@@ -331,6 +366,7 @@ impl Files {
                     .set_text("SSH disconnected. Reconnect to browse files.");
             }
         }
+        self.update_download_actions();
     }
     pub fn list(self: &Rc<Self>, path: String) {
         if !self.ready.get() {
@@ -360,7 +396,7 @@ impl Files {
         }
         self.preview.clear();
         self.preview_file.borrow_mut().take();
-        self.preview_download.set_sensitive(false);
+        self.update_download_actions();
         self.preview_panel.hide();
         self.status.set_text("Preview closed.");
     }
@@ -420,7 +456,7 @@ impl Files {
         self.preview_panel.show();
         self.status.set_text(&format!("Loading {path}…"));
         self.selected.borrow_mut().take();
-        self.download.set_sensitive(false);
+        self.update_download_actions();
         let job = self.session.job();
         self.preview_job.replace(Some(job.clone()));
         let session = self.session.clone();
@@ -463,7 +499,7 @@ impl Files {
         self.download_file(file);
     }
     fn download_file(self: &Rc<Self>, file: RemoteFile) {
-        if self.download_job.borrow().is_some() {
+        if self.download_job.borrow().is_some() || !self.ready.get() || !file.attrs.is_file() {
             return;
         }
         let dialog = gtk::FileChooserDialog::new(
@@ -490,12 +526,12 @@ impl Files {
         self.download_generation.set(generation);
         let job = self.session.job();
         self.download_job.replace(Some(job.clone()));
+        self.download_name.replace(file.name.clone());
         self.cancel.set_sensitive(true);
-        self.download.set_sensitive(false);
-        self.preview_download.set_sensitive(false);
+        self.update_download_actions();
         self.progress.set_fraction(0.);
         self.progress.show();
-        self.status.set_text("Downloading…");
+        self.set_download_status(&format!("Downloading {}…", file.name));
         let session = self.session.clone();
         let send = self.send.clone();
         self.workers.borrow_mut().push(std::thread::spawn(move || {
@@ -521,12 +557,8 @@ impl Files {
                 Event::Selected(generation, file, navigate)
                     if generation == self.preview_generation.get() =>
                 {
-                    self.selected.replace(Some(file.clone()));
                     self.preview_file.replace(Some(file.clone()));
-                    self.preview_download
-                        .set_sensitive(self.download_job.borrow().is_none());
-                    self.download
-                        .set_sensitive(self.download_job.borrow().is_none());
+                    self.update_download_actions();
                     if navigate {
                         self.wanted.replace(Some(file.path.clone()));
                         if file.name.starts_with('.') {
@@ -564,9 +596,7 @@ impl Files {
                                 self.list(file.path);
                                 continue;
                             }
-                            self.selected.replace(Some(file.clone()));
-                            self.download
-                                .set_sensitive(self.download_job.borrow().is_none());
+                            // A late preview result must not replace the user's list selection.
                             self.status.set_text(&file.path);
                             if let Some(prepared) = prepared {
                                 if let Err(e) = self.preview.show(prepared) {
@@ -590,8 +620,9 @@ impl Files {
                     } else {
                         done as f64 / total as f64
                     });
-                    self.status.set_text(&format!(
-                        "Downloading {} / {}",
+                    self.set_download_status(&format!(
+                        "Downloading {} · {} / {}",
+                        self.download_name.borrow(),
                         transport::display_size(Some(done)),
                         transport::display_size(Some(total))
                     ));
@@ -601,14 +632,11 @@ impl Files {
                 {
                     self.download_job.borrow_mut().take();
                     self.cancel.set_sensitive(false);
-                    self.preview_download
-                        .set_sensitive(self.preview_file.borrow().is_some());
-                    self.download
-                        .set_sensitive(self.selected.borrow().is_some());
+                    self.update_download_actions();
                     self.progress.hide();
-                    self.status.set_text(&match result {
+                    self.set_download_status(&match result {
                         Ok(path) => format!("Saved to {path}"),
-                        Err(e) => e,
+                        Err(e) => format!("{}: {e}", self.download_name.borrow()),
                     });
                 }
                 _ => (),
@@ -616,6 +644,42 @@ impl Files {
         }
         self.preview.tick();
         self.workers.borrow_mut().retain_mut(|w| !w.is_finished());
+    }
+    fn set_download_status(&self, message: &str) {
+        self.download_status.set_text(message);
+        self.download_status.set_tooltip_text(Some(message));
+        self.download_status.show();
+    }
+    fn update_download_actions(&self) {
+        let busy = self.download_job.borrow().is_some();
+        for (button, file, empty_hint) in [
+            (&self.download, &self.selected, "Select a file to download"),
+            (
+                &self.preview_download,
+                &self.preview_file,
+                "Open a file to download",
+            ),
+        ] {
+            let file = file.borrow();
+            let available = self.alive.get() && self.ready.get();
+            button.set_sensitive(
+                available && !busy && file.as_ref().is_some_and(|f| f.attrs.is_file()),
+            );
+            let hint = if !available {
+                "Connect to the host to download files".into()
+            } else if busy {
+                "Wait for the current download, or cancel it".into()
+            } else if let Some(file) = file.as_ref() {
+                if file.attrs.is_file() {
+                    format!("Download {} to this computer", file.name)
+                } else {
+                    "Select a regular file; folders cannot be downloaded".into()
+                }
+            } else {
+                empty_hint.into()
+            };
+            button.set_tooltip_text(Some(&hint));
+        }
     }
     pub fn shutdown(&self) {
         if !self.alive.replace(false) {
@@ -628,7 +692,7 @@ impl Files {
         }
         self.preview.clear();
         self.preview_file.borrow_mut().take();
-        self.preview_download.set_sensitive(false);
+        self.update_download_actions();
         self.preview_panel.hide();
     }
     pub fn refresh(self: &Rc<Self>) {
@@ -678,13 +742,7 @@ impl Files {
                 self.selected.replace(Some(file.clone()));
             }
         }
-        self.download.set_sensitive(
-            self.selected
-                .borrow()
-                .as_ref()
-                .is_some_and(|f| !f.attrs.is_dir())
-                && self.download_job.borrow().is_none(),
-        );
+        self.update_download_actions();
         self.updating.set(false);
     }
     pub fn join(&self) {
@@ -697,5 +755,211 @@ impl Drop for Files {
     fn drop(&mut self) {
         self.shutdown();
         self.join();
+    }
+}
+
+fn download_button() -> gtk::Button {
+    let button = gtk::Button::with_label("Download");
+    button.set_image(Some(&gtk::Image::from_icon_name(
+        Some("folder-download-symbolic"),
+        gtk::IconSize::Menu,
+    )));
+    button.set_always_show_image(true);
+    button.set_sensitive(false);
+    button
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use itda::{hosts::Host, transport::Attrs};
+
+    fn settle() {
+        let until = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < until {
+            while glib::MainContext::default().pending() {
+                glib::MainContext::default().iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn snapshot(window: &gtk::Window, name: &str) {
+        if let Some(directory) = std::env::var_os("ITDA_UI_SCREENSHOTS") {
+            let directory = std::path::PathBuf::from(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            window
+                .window()
+                .unwrap()
+                .pixbuf(0, 0, window.allocated_width(), window.allocated_height())
+                .unwrap()
+                .savev(directory.join(name), "png", &[])
+                .unwrap();
+        }
+    }
+
+    fn assert_download_target(button: &gtk::Button, expected: &str) {
+        let observed = Rc::new(RefCell::new(None));
+        let result = observed.clone();
+        glib::idle_add_local_once(move || {
+            for window in gtk::Window::list_toplevels() {
+                if let Ok(dialog) = window.downcast::<gtk::FileChooserDialog>() {
+                    result.replace(dialog.current_name().map(|name| name.to_string()));
+                    dialog.response(gtk::ResponseType::Cancel);
+                }
+            }
+        });
+        button.emit_clicked();
+        assert_eq!(observed.borrow().as_deref(), Some(expected));
+    }
+
+    // Called by the single ignored GTK test, after GTK is initialized on its thread.
+    pub(crate) fn download_actions_follow_their_file_and_fit_a_narrow_preview() {
+        let css = gtk::CssProvider::new();
+        css.load_from_data(include_bytes!("../assets/style.css"))
+            .unwrap();
+        gtk::StyleContext::add_provider_for_screen(
+            &gdk::Screen::default().unwrap(),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        window.set_default_size(240, 460);
+        let session = Session::new(Host::new("UI fixture", "itda-ui-test.invalid")).unwrap();
+        let files = Files::new(&window, session);
+        window.add(&files.preview_panel);
+        window.show_all();
+        files.preview_panel.show();
+        files.ready.set(true); // Fixture events below never start an SSH connection.
+        let file = |name: &str, permissions| RemoteFile {
+            name: name.into(),
+            path: format!("/remote/{name}"),
+            attrs: Attrs {
+                size: Some(4096),
+                permissions: Some(permissions),
+                ..Attrs::default()
+            },
+        };
+        let previewed = file("experiment-results-with-a-long-filename.txt", 0o100644);
+        let selected = file("another-file.txt", 0o100644);
+        let folder = file("results", 0o040755);
+        files
+            .entries
+            .replace(vec![previewed.clone(), selected.clone(), folder]);
+        files.render_list();
+        files
+            .tree
+            .selection()
+            .select_path(&gtk::TreePath::from_indicesv(&[1]));
+        files.preview.loading(&previewed.name);
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cache.path().join("preview"),
+            "Experiment results\n\nRun 01: complete\nRun 02: complete\n",
+        )
+        .unwrap();
+        files
+            .send
+            .send(Event::Selected(0, previewed.clone(), false))
+            .unwrap();
+        files
+            .send
+            .send(Event::Preview(
+                0,
+                Ok((
+                    previewed.clone(),
+                    Some(Prepared {
+                        cache,
+                        name: previewed.name.clone(),
+                        kind: Kind::Text,
+                        line: None,
+                        column: None,
+                    }),
+                )),
+            ))
+            .unwrap();
+        files.poll();
+        settle();
+        assert!(files.preview_download.is_mapped() && files.preview_download.is_sensitive());
+        assert!(!files.cancel.is_visible());
+        assert!(
+            window.allocated_width() <= 242,
+            "Actions must fit the 240px panel"
+        );
+        assert!(files.preview_download.allocated_height() >= 32);
+        snapshot(&window, "download-240px.png");
+        // A late preview result must not redirect the selected-file action.
+        assert_download_target(&files.download, &selected.name);
+        assert_download_target(&files.preview_download, &previewed.name);
+        assert!(files.download_job.borrow().is_none());
+
+        let job = files.session.job();
+        files.download_job.replace(Some(job.clone()));
+        files.download_name.replace(previewed.name.clone());
+        files.cancel.set_sensitive(true);
+        files.progress.show();
+        files.update_download_actions();
+        files.send.send(Event::Progress(0, 2048, 4096)).unwrap();
+        files.poll();
+        files.status.set_text("Loading another folder…");
+        assert!(files.download_status.text().contains(&previewed.name));
+        assert_eq!(files.progress.fraction(), 0.5);
+        assert!(!files.download.is_sensitive() && !files.preview_download.is_sensitive());
+        assert!(files.cancel.is_visible());
+        settle();
+        assert!(
+            window.allocated_width() <= 242,
+            "Cancel must fit beside Download"
+        );
+        snapshot(&window, "download-active-240px.png");
+        files
+            .tree
+            .selection()
+            .select_path(&gtk::TreePath::from_indicesv(&[2]));
+        files.cancel.emit_clicked();
+        assert!(job.check().is_err());
+        files
+            .send
+            .send(Event::Downloaded(0, Err("Cancelled".into())))
+            .unwrap();
+        files.poll();
+        assert!(
+            !files.download.is_sensitive(),
+            "Folders must stay disabled after a transfer"
+        );
+        assert!(files.preview_download.is_sensitive());
+        assert!(!files.cancel.is_visible() && !files.progress.is_visible());
+        files
+            .tree
+            .selection()
+            .select_path(&gtk::TreePath::from_indicesv(&[1]));
+        assert!(files.download.is_sensitive());
+        files.tree.selection().unselect_all();
+        assert!(!files.download.is_sensitive());
+        files.set_ready(false);
+        assert!(!files.preview_download.is_sensitive());
+        files.ready.set(true);
+        files.update_download_actions();
+        files
+            .send
+            .send(Event::Downloaded(0, Ok("/local/experiment.txt".into())))
+            .unwrap();
+        files.poll();
+        window.resize(420, 460);
+        settle();
+        snapshot(&window, "download-complete-420px.png");
+        files.close_preview();
+        assert!(!files.preview_download.is_sensitive());
+        files
+            .send
+            .send(Event::Selected(0, previewed, false))
+            .unwrap();
+        files.poll();
+        assert!(
+            !files.preview_download.is_sensitive(),
+            "A stale event cannot reopen a closed file"
+        );
+        files.shutdown();
+        window.close();
     }
 }

@@ -25,7 +25,21 @@ cd itda
 
 Close the existing app before restarting, then reopen the video. This fixes missing installed plugins for the existing binary without a Rust rebuild. `libav` supplies software decoders; `plugins-bad` supplies additional parsers such as `h264parse`. For read-only codec diagnostics, use `gst-inspect-1.0 gtksink`, `gst-inspect-1.0 h264parse`, `gst-inspect-1.0 avdec_h264`, and `gst-inspect-1.0 avdec_aac` (install `gstreamer1.0-tools` if needed).
 
-The preview panel is shared by the Terminal and Files & Preview views. It starts hidden, opens on the right when a file is opened, and remembers its divider width within the workspace. Its Save icon downloads the **previewed file**, even if a different row is selected in the file browser. Download progress and cancellation are available in the panel. Close it with **×** to stop playback, cancel pending preview loading, remove the temporary preview cache, and return the full width to the terminal or file browser. Ordinary downloads continue. Switching between Terminal and Files keeps a visible video playing; switching workspaces pauses it.
+The preview panel is shared by the Terminal and Files & Preview views. It starts hidden, opens on the right when a file is opened, and remembers its divider width within the workspace. Close it with **×** to stop playback, cancel pending preview loading, remove the temporary preview cache, and return the full width to the terminal or file browser. Ordinary downloads continue. Switching between Terminal and Files keeps a visible video playing; switching workspaces pauses it.
+
+## Download a remote file
+
+1. Open a file from a terminal link or double-click it in **Files & Preview**.
+2. Click the blue **Download** button directly below the preview's filename. The download icon and **Save to this computer** hint identify the remote-to-local action.
+3. Choose a local folder and filename, then click **Download** in the dialog. Existing files require overwrite confirmation.
+
+To download without opening a preview, select a file in **Files & Preview** and use **Download** beside the remote path. This button acts on the selected row; the preview's button always acts on the previewed file, even when another row is selected. File types without an inline preview can still be downloaded.
+
+During a transfer, both Download buttons are disabled and **Cancel** appears. The progress bar and filename remain visible while you browse other files; completion shows **Saved to** and the destination. Hover over truncated transfer text to read it in full. Transfers are atomic: a failed or cancelled download preserves an existing destination file. Closing the preview does not cancel a download; its progress and Cancel button remain available in **Files & Preview**.
+
+Download is disabled when disconnected or when no regular file is selected. Folder downloads are not supported.
+
+## Preview sizing
 
 **Double-click an image or video** to expand the preview to a width calculated from its display aspect ratio and the available height. A strip of the terminal remains visible, and the media retains its aspect ratio. Double-click again to restore the normal split width (420 pixels initially, or the width you set by dragging the divider). The expand/restore icon in the preview header does the same thing. Playback position, pause state, and terminal sessions are preserved. While expanded, resizing the application refits the preview; closing it or opening another file restores the normal size. Portrait media that already fills the available height may not become larger. Images can scale above their original size in expanded mode; normal mode fits them within the panel without upscaling.
 
