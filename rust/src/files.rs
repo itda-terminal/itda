@@ -74,10 +74,6 @@ impl Files {
         cancel.set_tooltip_text(Some("Cancel the current download"));
         cancel.set_no_show_all(true);
         cancel.set_sensitive(false);
-        cancel
-            .bind_property("sensitive", &cancel, "visible")
-            .sync_create()
-            .build();
         toolbar.pack_start(&up, false, false, 0);
         toolbar.pack_start(&refresh, false, false, 0);
         toolbar.pack_start(&path, true, true, 0);
@@ -455,8 +451,7 @@ impl Files {
         self.preview.loading(&path);
         self.preview_panel.show();
         self.status.set_text(&format!("Loading {path}…"));
-        self.selected.borrow_mut().take();
-        self.update_download_actions();
+        // The list action continues to follow the highlighted row while the preview loads.
         let job = self.session.job();
         self.preview_job.replace(Some(job.clone()));
         let session = self.session.clone();
@@ -527,7 +522,6 @@ impl Files {
         let job = self.session.job();
         self.download_job.replace(Some(job.clone()));
         self.download_name.replace(file.name.clone());
-        self.cancel.set_sensitive(true);
         self.update_download_actions();
         self.progress.set_fraction(0.);
         self.progress.show();
@@ -631,7 +625,6 @@ impl Files {
                     if generation == self.download_generation.get() =>
                 {
                     self.download_job.borrow_mut().take();
-                    self.cancel.set_sensitive(false);
                     self.update_download_actions();
                     self.progress.hide();
                     self.set_download_status(&match result {
@@ -652,6 +645,8 @@ impl Files {
     }
     fn update_download_actions(&self) {
         let busy = self.download_job.borrow().is_some();
+        self.cancel.set_sensitive(busy);
+        self.cancel.set_visible(busy);
         for (button, file, empty_hint) in [
             (&self.download, &self.selected, "Select a file to download"),
             (
