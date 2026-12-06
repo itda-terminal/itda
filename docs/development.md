@@ -24,7 +24,7 @@ The executable dynamically links system libraries; it is not a standalone binary
 
 ## Tests and checks
 
-Only the independent SFTP test server requires Python and Paramiko. It imports no application code and does not connect to your saved hosts.
+The independent SFTP test server requires Python and Paramiko. It imports no application code and does not connect to your saved hosts. The package-notice collector also uses Python 3's standard library at build time. The installed application does not require Python.
 
 ```bash
 sudo apt install python3-paramiko
@@ -57,11 +57,11 @@ The packaging script creates a local `.deb` and checksum. Prebuilt binary releas
 From the repository root:
 
 ```bash
-sudo apt install dpkg-dev desktop-file-utils
+sudo apt install dpkg-dev desktop-file-utils python3
 ./scripts/package-deb.sh
 ```
 
-Use `--offline` when Cargo dependencies are already cached, or `--skip-build` to package an existing release executable. Packages are written to `output/packages/` and contain `/usr/bin/itda` plus an application-menu entry and the project documentation. Native runtime dependencies are derived from the executable with `dpkg-shlibdeps`.
+Use `--offline` when Cargo dependencies are already cached, or `--skip-build` to package an existing release executable. Keep the executable, Cargo.lock, cached dependencies and active Rust toolchain from the same build when using `--skip-build`; Cargo and rustc are still needed to collect notices. Packages are written to `output/packages/` and contain `/usr/bin/itda`, an application-menu entry, the Itda icon, project documentation, Cargo dependency licenses and Rust standard-library notices. Native runtime dependencies are derived from the executable with `dpkg-shlibdeps`.
 
 For version 0.1.0 on amd64:
 
@@ -70,4 +70,4 @@ sudo apt install ./output/packages/itda_0.1.0_amd64.deb
 itda
 ```
 
-The application menu shows **Itda** (**잇다** in Korean). Packages target the build machine's architecture and native libraries. Packaging has been checked on Ubuntu 22.04 amd64 through extraction, CLI checks, and an installation simulation; installation on other distributions has not been validated. Public binary releases still need maintainer metadata and dependency license notices.
+The application menu shows **Itda** (**잇다** in Korean). Packages target the build machine's architecture and native libraries. Packaging has been checked on Ubuntu 22.04 amd64 through extraction, CLI checks, and an installation simulation; installation on other distributions has not been validated. The notice collector reads the native dependency graph from Cargo.lock and copies the active toolchain's standard-library notices. These notices do not select a license for Itda itself.
