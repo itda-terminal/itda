@@ -1,0 +1,124 @@
+name: CI
+
+"on":
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  linux:
+    name: Ubuntu 22.04 · test and package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          # LLVM's versioned unwind headers conflict with GStreamer's libunwind-dev.
+          # https://github.com/actions/runner-images/issues/9546
+          sudo apt-get remove -y 'libunwind-*-dev'
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-3-dev libvte-2.91-dev \
+            libunwind-dev libgstreamer1.0-dev gstreamer1.0-gtk3 gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav \
+            openssh-client python3 python3-paramiko dpkg-dev desktop-file-utils \
+            xvfb xauth dbus-x11
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            --component rustfmt --component clippy --component rust-docs
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Cache Cargo dependencies and build outputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git/db
+            rust/target
+          key: ubuntu-22.04-${{ runner.arch }}-rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            ubuntu-22.04-${{ runner.arch }}-rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('rust/Cargo.lock') }}-
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked --manifest-path rust/Cargo.toml
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path rust/Cargo.toml --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --offline --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run unit and SFTP tests
+        run: cargo test --locked --offline --manifest-path rust/Cargo.toml
+
+      - name: Run the GTK test in a virtual display
+        env:
+          GDK_BACKEND: x11
+          NO_AT_BRIDGE: "1"
+          ITDA_UI_SCREENSHOTS: ${{ runner.temp }}/itda-ui
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- \
+            cargo test --locked --offline --manifest-path rust/Cargo.toml \
+            --bin itda -- --ignored --test-threads=1
+
+      - name: Upload GTK layout screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: itda-ui-preview
+          path: ${{ runner.temp }}/itda-ui/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Build the release executable and Debian package
+        run: ./scripts/package-deb.sh --offline
+
+      - name: Verify and install the package
+        run: |
+          cd output/packages
+          sha256sum -c ./*.deb.sha256
+          packages=(./*.deb)
+          test "${#packages[@]}" -eq 1
+          package="${packages[0]}"
+          test "$(dpkg-deb -f "$package" Architecture)" = amd64
+          sudo apt-get install -y --no-install-recommends "$PWD/$package"
+          cmp /usr/bin/itda ../../rust/target/release/itda
+          version="$(dpkg-deb -f "$package" Version)"
+          test "$(itda --version)" = "Itda $version"
+          itda --help
+          desktop-file-validate /usr/share/applications/itda.desktop
+          test -s /usr/share/icons/hicolor/scalable/apps/itda.svg
+          test -s /usr/share/doc/itda/THIRD_PARTY_NOTICES.txt
+          test -s /usr/share/doc/itda/rust-COPYRIGHT-library.html
+
+      - name: Upload the verified installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: itda-ubuntu-22.04-amd64
+          path: |
+            output/packages/*.deb
+            output/packages/*.deb.sha256
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::File,
     io::{Read, Write},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
@@ -300,6 +300,7 @@ struct Process {
     out: ChildStdout,
     err: File,
     job: Job,
+    timeout: Duration,
 }
 impl Process {
     fn spawn(argv: &[String], job: Job) -> Result<Self> {
@@ -321,6 +322,7 @@ impl Process {
             out,
             err,
             job,
+            timeout: Duration::from_secs(30),
         };
         nonblocking(p.out.as_raw_fd())?;
         nonblocking(p.input.as_ref().unwrap().as_raw_fd())?;
@@ -335,7 +337,7 @@ impl Process {
         String::from_utf8_lossy(&b).trim().into()
     }
     fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + self.timeout;
         let pipe = self.input.as_mut().context("Closed pipe")?;
         while !bytes.is_empty() {
             wait_io(pipe.as_raw_fd(), libc::POLLOUT, &self.job, until)?;
@@ -351,7 +353,7 @@ impl Process {
         Ok(())
     }
     fn read_exact(&mut self, mut bytes: &mut [u8]) -> Result<()> {
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + self.timeout;
         while !bytes.is_empty() {
             wait_io(self.out.as_raw_fd(), libc::POLLIN, &self.job, until)?;
             match self.out.read(bytes) {
@@ -451,6 +453,18 @@ pub struct RemoteFile {
     pub path: String,
     pub attrs: Attrs,
 }
+#[derive(Clone, Debug)]
+pub struct UploadFile {
+    pub local: std::path::PathBuf,
+    pub remote: String,
+    pub name: String,
+    pub replace: bool,
+}
+#[derive(Clone, Debug)]
+pub struct UploadPlan {
+    pub directory: String,
+    pub files: Vec<UploadFile>,
+}
 struct Packet {
     data: Vec<u8>,
     pos: usize,
@@ -537,12 +551,21 @@ fn path_arg(path: &str) -> Result<Vec<u8>> {
 pub struct Sftp {
     process: Process,
     id: u32,
+    argv: Vec<String>,
+    posix_rename: bool,
 }
 impl Sftp {
     pub fn connect(argv: &[String], job: Job) -> Result<Self> {
+        Self::connect_timeout(argv, job, Duration::from_secs(30))
+    }
+    fn connect_timeout(argv: &[String], job: Job, timeout: Duration) -> Result<Self> {
+        let mut process = Process::spawn(argv, job)?;
+        process.timeout = timeout;
         let mut s = Self {
-            process: Process::spawn(argv, job)?,
+            process,
             id: 0,
+            argv: argv.to_vec(),
+            posix_rename: false,
         };
         s.send(&[1, 0, 0, 0, 3])?;
         let mut p = s.receive()?;
@@ -550,6 +573,13 @@ impl Sftp {
             p.byte()? == 2 && p.u32()? == 3,
             "Server must support SFTP v3"
         );
+        while p.pos < p.data.len() {
+            let name = p.bytes()?;
+            let version = p.bytes()?;
+            if name == b"posix-rename@openssh.com" && version == b"1" {
+                s.posix_rename = true;
+            }
+        }
         Ok(s)
     }
     fn send(&mut self, data: &[u8]) -> Result<()> {
@@ -595,6 +625,24 @@ impl Sftp {
     }
     pub fn stat(&mut self, path: &str) -> Result<Attrs> {
         self.expect(17, path_arg(path)?, 105)?.attrs()
+    }
+    pub fn lstat(&mut self, path: &str) -> Result<Option<Attrs>> {
+        let (kind, mut p) = self.request(7, path_arg(path)?)?;
+        if kind == 101 {
+            let code = p.u32()?;
+            let message = p.string()?;
+            if code == 2 {
+                return Ok(None);
+            }
+            bail!("SFTP error {code}: {message}");
+        }
+        ensure!(kind == 105, "Invalid file attributes response");
+        Ok(Some(p.attrs()?))
+    }
+    fn ok(&mut self, kind: u8, payload: Vec<u8>) -> Result<()> {
+        let (kind, mut p) = self.request(kind, payload)?;
+        ensure!(kind == 101 && p.status()? == 0, "Invalid SFTP status");
+        Ok(())
     }
     pub fn inspect(&mut self, path: &str) -> Result<RemoteFile> {
         let path = self.normalize(path)?;
@@ -708,6 +756,201 @@ impl Sftp {
         self.process.job.check()?;
         temp.as_file().sync_all()?;
         temp.persist(destination).context("Cannot save download")?;
+        Ok(())
+    }
+    pub fn plan_upload(
+        &mut self,
+        sources: &[std::path::PathBuf],
+        directory: &str,
+    ) -> Result<UploadPlan> {
+        ensure!(!sources.is_empty(), "Choose at least one local file");
+        let directory = self.inspect(directory)?;
+        ensure!(
+            directory.attrs.is_dir(),
+            "Upload destination must be a remote folder"
+        );
+        let mut names = std::collections::HashSet::new();
+        let mut files = vec![];
+        for source in sources {
+            let name = source
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("Upload filenames must be valid UTF-8")?;
+            ensure!(
+                names.insert(name.to_owned()),
+                "More than one selected file is named {name}; upload them separately"
+            );
+            ensure!(
+                std::fs::metadata(source)
+                    .with_context(|| format!("Cannot read {}", source.display()))?
+                    .is_file(),
+                "{} is not a regular file; folder uploads are not supported",
+                source.display()
+            );
+            let remote = format!("{}/{}", directory.path.trim_end_matches('/'), name);
+            let existing = self.lstat(&remote)?;
+            if let Some(attrs) = &existing {
+                ensure!(
+                    attrs.is_file(),
+                    "Cannot replace a folder or symbolic link: {remote}"
+                );
+                ensure!(
+                    self.posix_rename,
+                    "A file exists at {remote}, and this server does not support atomic replacement; rename the local file first"
+                );
+            }
+            files.push(UploadFile {
+                local: source.clone(),
+                remote,
+                name: name.into(),
+                replace: existing.is_some(),
+            });
+        }
+        Ok(UploadPlan {
+            directory: directory.path,
+            files,
+        })
+    }
+    pub fn upload(
+        &mut self,
+        source: &Path,
+        remote: &str,
+        replace: bool,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<()> {
+        self.process.job.check()?;
+        ensure!(
+            std::fs::metadata(source)?.is_file(),
+            "Only regular files can be uploaded"
+        );
+        let mut input = File::open(source).context("Cannot open local file")?;
+        let before = input.metadata()?;
+        ensure!(before.is_file(), "Only regular files can be uploaded");
+        let size = before.len();
+        path_arg(remote)?;
+        ensure!(
+            remote
+                .rsplit('/')
+                .next()
+                .is_some_and(|s| !s.is_empty() && s != "." && s != ".."),
+            "Missing destination filename"
+        );
+        let mut permissions = before.permissions().mode() & 0o777;
+        if let Some(attrs) = self.lstat(remote)? {
+            ensure!(replace, "A file already exists at {remote}");
+            ensure!(
+                attrs.is_file(),
+                "Cannot replace a folder or symbolic link: {remote}"
+            );
+            ensure!(
+                self.posix_rename,
+                "This server does not support atomic replacement; upload with a different filename"
+            );
+            if let Some(mode) = attrs.permissions {
+                permissions = mode & 0o777;
+            }
+        }
+        let marker = tempfile::Builder::new()
+            .prefix(".itda-upload-")
+            .tempfile()?;
+        let temporary = format!(
+            "{}/{}",
+            parent(remote).trim_end_matches('/'),
+            marker.path().file_name().unwrap().to_string_lossy()
+        );
+        let mut args = path_arg(&temporary)?;
+        args.extend_from_slice(&(2u32 | 8 | 32).to_be_bytes());
+        args.extend_from_slice(&4u32.to_be_bytes());
+        args.extend_from_slice(&0o600u32.to_be_bytes());
+        let handle = self.expect(3, args, 102)
+            .with_context(|| format!("Cannot create upload temporary file {temporary}; if the connection was interrupted, a partial file may remain there"))?
+            .bytes()?;
+        let mut publishing = false;
+        let result = (|| {
+            let mut offset = 0u64;
+            let mut buffer = [0; 32768];
+            progress(0, size);
+            loop {
+                self.process.job.check()?;
+                let count = input.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                ensure!(
+                    offset + count as u64 <= size,
+                    "Local file grew during upload; retry when writing finishes"
+                );
+                let mut args = vec![];
+                string(&mut args, &handle);
+                args.extend_from_slice(&offset.to_be_bytes());
+                string(&mut args, &buffer[..count]);
+                self.ok(6, args)?;
+                offset += count as u64;
+                progress(offset, size);
+            }
+            let after = input.metadata()?;
+            ensure!(
+                offset == size && after.len() == size && after.modified()? == before.modified()?,
+                "Local file changed during upload; retry when writing finishes"
+            );
+            let mut attributes = vec![];
+            string(&mut attributes, &handle);
+            attributes.extend_from_slice(&4u32.to_be_bytes());
+            attributes.extend_from_slice(&permissions.to_be_bytes());
+            self.ok(10, attributes)?;
+            self.close_handle(&handle)?;
+            self.process.job.check()?;
+            let existing = self.lstat(remote)?;
+            if let Some(attrs) = &existing {
+                ensure!(replace, "A file already exists at {remote}");
+                ensure!(
+                    attrs.is_file(),
+                    "Cannot replace a folder or symbolic link: {remote}"
+                );
+                ensure!(
+                    self.posix_rename,
+                    "This server does not support atomic replacement; upload with a different filename"
+                );
+            }
+            let mut args = vec![];
+            let kind = if existing.is_some() && replace {
+                string(&mut args, b"posix-rename@openssh.com");
+                200
+            } else {
+                18
+            };
+            string(&mut args, temporary.as_bytes());
+            string(&mut args, remote.as_bytes());
+            publishing = true;
+            self.ok(kind, args)
+                .context("Cannot publish uploaded file")?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let error = if publishing {
+                error.context(format!(
+                    "Upload completion could not be confirmed; check {remote} before retrying"
+                ))
+            } else {
+                error
+            };
+            let _ = self.process.child.kill();
+            let _ = self.process.child.wait();
+            let cleanup = (|| {
+                let mut cleanup =
+                    Self::connect_timeout(&self.argv, Job::default(), Duration::from_secs(2))?;
+                if cleanup.lstat(&temporary)?.is_some() {
+                    cleanup.ok(13, path_arg(&temporary)?)?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })();
+            return match cleanup {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(error.context(format!(
+                    "Temporary file may remain at {temporary}: {cleanup:#}"
+                ))),
+            };
+        }
         Ok(())
     }
 }
@@ -994,6 +1237,170 @@ mod tests {
         assert_eq!(std::fs::read(&dest)?, content);
         job.cancel();
         assert!(s.list("/").is_err());
+        Ok(())
+    }
+    #[test]
+    fn real_sftp_upload_roundtrip_replacement_and_empty_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = tempfile::tempdir()?;
+        let source = local.path().join("video.MOV");
+        let content: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&source, &content)?;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o750))?;
+        let name = "/영상 with spaces;$'\".MOV";
+        let destination = root.path().join(&name[1..]);
+        let mut s = Sftp::connect(&sftp_fixture_command(root.path()), Job::default())?;
+        let mut seen = vec![];
+        s.upload(&source, name, false, |done, total| {
+            assert!(!destination.exists());
+            seen.push((done, total));
+        })?;
+        assert_eq!(
+            seen.last(),
+            Some(&(content.len() as u64, content.len() as u64))
+        );
+        assert_eq!(std::fs::read(&destination)?, content);
+        assert_eq!(
+            std::fs::metadata(&destination)?.permissions().mode() & 0o777,
+            0o750
+        );
+        let downloaded = local.path().join("roundtrip");
+        s.download(name, &downloaded, None, |_, _| {})?;
+        assert_eq!(std::fs::read(downloaded)?, content);
+        std::fs::write(&source, b"replacement")?;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600))?;
+        assert!(s.upload(&source, name, false, |_, _| {}).is_err());
+        assert_eq!(std::fs::read(&destination)?, content);
+        s.upload(&source, name, true, |_, _| {
+            assert_eq!(std::fs::read(&destination).unwrap(), content);
+        })?;
+        assert_eq!(std::fs::read(&destination)?, b"replacement");
+        assert_eq!(
+            std::fs::metadata(&destination)?.permissions().mode() & 0o777,
+            0o750
+        );
+        std::fs::write(&source, b"")?;
+        s.upload(&source, "/empty", false, |_, _| {})?;
+        assert_eq!(std::fs::metadata(root.path().join("empty"))?.len(), 0);
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 2);
+        Ok(())
+    }
+    #[test]
+    fn real_sftp_cancelled_and_changed_uploads_preserve_existing_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = tempfile::tempdir()?;
+        let source = local.path().join("video.MOV");
+        let destination = root.path().join("video.MOV");
+        std::fs::write(&destination, b"original")?;
+        let argv = sftp_fixture_command(root.path());
+        for cancel in [true, false] {
+            std::fs::write(&source, vec![7; 200_000])?;
+            let job = Job::default();
+            let mut s = Sftp::connect(&argv, job.clone())?;
+            let mut changed = false;
+            assert!(
+                s.upload(&source, "/video.MOV", true, |done, _| {
+                    if done > 0 && !changed {
+                        changed = true;
+                        if cancel {
+                            job.cancel();
+                        } else {
+                            std::fs::OpenOptions::new()
+                                .append(true)
+                                .open(&source)
+                                .unwrap()
+                                .write_all(b"growth")
+                                .unwrap();
+                        }
+                    }
+                })
+                .is_err()
+            );
+            assert!(changed);
+            assert_eq!(std::fs::read(&destination)?, b"original");
+            assert_eq!(std::fs::read_dir(root.path())?.count(), 1);
+        }
+        Ok(())
+    }
+    #[test]
+    fn real_sftp_upload_rejects_folders_symlinks_and_unsupported_replacement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = tempfile::tempdir()?;
+        let source = local.path().join("source");
+        std::fs::write(&source, b"data")?;
+        std::fs::create_dir(root.path().join("folder"))?;
+        std::fs::write(root.path().join("original"), b"original")?;
+        std::os::unix::fs::symlink("original", root.path().join("link"))?;
+        std::os::unix::fs::symlink("missing", root.path().join("dangling"))?;
+        let mut argv = sftp_fixture_command(root.path());
+        let mut s = Sftp::connect(&argv, Job::default())?;
+        assert!(
+            s.upload(local.path(), "/no-folder", false, |_, _| {})
+                .is_err()
+        );
+        for name in ["/folder", "/link", "/dangling"] {
+            assert!(s.upload(&source, name, true, |_, _| {}).is_err());
+        }
+        argv.push("--no-posix-rename".into());
+        let mut s = Sftp::connect(&argv, Job::default())?;
+        assert!(s.upload(&source, "/original", true, |_, _| {}).is_err());
+        s.upload(&source, "/new", false, |_, _| {})?;
+        assert_eq!(std::fs::read(root.path().join("original"))?, b"original");
+        assert_eq!(std::fs::read(root.path().join("new"))?, b"data");
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 5);
+        Ok(())
+    }
+    #[test]
+    fn real_sftp_upload_does_not_replace_a_file_created_during_transfer() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = tempfile::NamedTempFile::new()?;
+        std::fs::write(local.path(), vec![3; 100_000])?;
+        let destination = root.path().join("race");
+        let mut s = Sftp::connect(&sftp_fixture_command(root.path()), Job::default())?;
+        assert!(
+            s.upload(local.path(), "/race", false, |done, _| {
+                if done > 0 {
+                    std::fs::write(&destination, b"other writer").unwrap();
+                }
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(destination)?, b"other writer");
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 1);
+        Ok(())
+    }
+    #[test]
+    fn real_sftp_upload_plan_checks_the_whole_selection_without_writing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = tempfile::tempdir()?;
+        let first = local.path().join("first.txt");
+        let second = local.path().join("second.txt");
+        std::fs::write(&first, b"first")?;
+        std::fs::write(&second, b"second")?;
+        std::fs::create_dir(root.path().join("outputs"))?;
+        std::fs::write(root.path().join("outputs/first.txt"), b"original")?;
+        let mut s = Sftp::connect(&sftp_fixture_command(root.path()), Job::default())?;
+        let plan = s.plan_upload(&[first.clone(), second], "/outputs/.")?;
+        assert_eq!(plan.directory, "/outputs");
+        assert_eq!(plan.files.len(), 2);
+        assert!(plan.files[0].replace);
+        assert!(!plan.files[1].replace);
+        assert_eq!(plan.files[1].remote, "/outputs/second.txt");
+        assert!(s.plan_upload(&[], "/outputs").is_err());
+        assert!(
+            s.plan_upload(&[first.clone(), first.clone()], "/outputs")
+                .is_err()
+        );
+        assert!(
+            s.plan_upload(&[first.clone(), local.path().into()], "/outputs")
+                .is_err()
+        );
+        assert!(s.plan_upload(&[first], "/outputs/first.txt").is_err());
+        assert_eq!(std::fs::read_dir(root.path().join("outputs"))?.count(), 1);
+        assert_eq!(
+            std::fs::read(root.path().join("outputs/first.txt"))?,
+            b"original"
+        );
         Ok(())
     }
 }

@@ -150,10 +150,10 @@ impl Workspace {
             last_poll: Cell::new(Instant::now() - Duration::from_secs(10)),
         });
         let weak = Rc::downgrade(&w);
-        w.files.preview.video_zoom.connect_toggled(move |button| {
+        w.files.preview.media_zoom.connect_toggled(move |button| {
             if let Some(w) = weak.upgrade() {
                 if button.is_active() {
-                    let (aspect, height) = w.files.preview.video_geometry();
+                    let (aspect, height) = w.files.preview.media_geometry();
                     w.preview_split.expand(aspect, height);
                 } else {
                     w.preview_split.restore();

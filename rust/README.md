@@ -12,5 +12,6 @@ cargo test --locked --manifest-path rust/Cargo.toml
 ```
 
 `run.sh` is the default launcher. `run-rust.sh` is a compatibility alias.
-The application does not require Python; only the independent SFTP test server
-in `tests/fixtures/sftp_server.py` uses Python and Paramiko.
+The application does not require Python. The independent SFTP test server
+in `tests/fixtures/sftp_server.py` uses Python and Paramiko; the optional Debian
+package build also uses Python 3 to collect third-party license notices.

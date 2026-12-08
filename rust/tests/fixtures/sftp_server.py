@@ -13,6 +13,16 @@ import sys
 import paramiko
 
 
+class Handle(paramiko.SFTPHandle):
+    def chattr(self, attr):
+        try:
+            if attr.st_mode is not None:
+                os.fchmod(self.writefile.fileno(), attr.st_mode)
+            return paramiko.SFTP_OK
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+
 class Files(paramiko.SFTPServerInterface):
     def __init__(self, server, *, root):
         super().__init__(server)
@@ -46,17 +56,61 @@ class Files(paramiko.SFTPServerInterface):
         except OSError as exc:
             return paramiko.SFTPServer.convert_errno(exc.errno)
 
-    lstat = stat
+    def lstat(self, path):
+        try:
+            return paramiko.SFTPAttributes.from_stat(self.local(path).lstat())
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
 
     def open(self, path, flags, attr):
-        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
-            return paramiko.SFTP_PERMISSION_DENIED
         try:
-            handle = paramiko.SFTPHandle(flags)
-            handle.readfile = self.local(path).open("rb")
+            handle = Handle(flags)
+            fd = os.open(self.local(path), flags, attr.st_mode or 0o600)
+            mode = "r+b" if flags & os.O_RDWR else "wb" if flags & os.O_WRONLY else "rb"
+            stream = os.fdopen(fd, mode)
+            if flags & (os.O_WRONLY | os.O_RDWR):
+                handle.writefile = stream
+            if not flags & os.O_WRONLY:
+                handle.readfile = stream
             return handle
         except OSError as exc:
             return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def remove(self, path):
+        try:
+            self.local(path).unlink()
+            return paramiko.SFTP_OK
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def rename(self, old, new):
+        try:
+            os.link(self.local(old), self.local(new))
+            self.local(old).unlink()
+            return paramiko.SFTP_OK
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def posix_rename(self, old, new):
+        try:
+            os.replace(self.local(old), self.local(new))
+            return paramiko.SFTP_OK
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+
+class Server(paramiko.SFTPServer):
+    def _send_server_version(self):
+        kind, data = self._read_packet()
+        if kind != paramiko.sftp.CMD_INIT:
+            raise paramiko.SFTPError("Expected INIT")
+        message = paramiko.Message()
+        message.add_int(3)
+        if "--no-posix-rename" not in sys.argv:
+            message.add_string("posix-rename@openssh.com")
+            message.add_string("1")
+        self._send_packet(paramiko.sftp.CMD_VERSION, message)
+        return int.from_bytes(data[:4], "big")
 
 
 class StdioChannel:
@@ -84,7 +138,7 @@ class StdioChannel:
 
 if __name__ == "__main__":
     channel = StdioChannel()
-    server = paramiko.SFTPServer(channel, "sftp", paramiko.ServerInterface(), Files, root=sys.argv[1])
+    server = Server(channel, "sftp", paramiko.ServerInterface(), Files, root=sys.argv[1])
     try:
         server.start_subsystem("sftp", channel, channel)
     finally:

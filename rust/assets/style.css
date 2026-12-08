@@ -150,6 +150,8 @@ notebook > header button.flat { min-height: 16px; min-width: 16px; padding: 1px;
 .preview { background: @bg; border: none; border-radius: 0; padding: 0; }
 .preview-header { background: @raised; border-bottom: 1px solid @border; padding: 2px 8px; min-height: 26px; }
 .preview-header button.flat { padding: 1px 3px; min-height: 20px; min-width: 20px; }
+.download-actions { background: @raised; padding: 8px; border-bottom: 1px solid @border; }
+.download-actions button { min-height: 26px; padding: 3px 9px; }
 .preview-body { padding: 8px; }
 .file-split > separator { padding: 0; margin: 0; border: none; min-width: 2px; min-height: 2px; }
 treeview { background: @surface; color: @ink; }

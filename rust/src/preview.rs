@@ -46,11 +46,12 @@ pub struct Preview {
     pub root: gtk::Box,
     pub header: gtk::Box,
     pub close: gtk::Button,
-    pub video_zoom: gtk::ToggleButton,
+    pub media_zoom: gtk::ToggleButton,
     title: gtk::Label,
     body: gtk::Box,
     current: RefCell<Option<Prepared>>,
     player: RefCell<Option<gst::Element>>,
+    image_aspect: Cell<Option<f64>>,
     controls: RefCell<Option<(gtk::Button, gtk::Scale, gtk::Label)>>,
     paused: Cell<bool>,
     seeking: Cell<bool>,
@@ -74,27 +75,27 @@ impl Preview {
         close.set_sensitive(false);
         header.pack_start(&title, true, true, 0);
         header.pack_end(&close, false, false, 0);
-        let video_zoom = gtk::ToggleButton::new();
-        video_zoom.set_image(Some(&gtk::Image::from_icon_name(
+        let media_zoom = gtk::ToggleButton::new();
+        media_zoom.set_image(Some(&gtk::Image::from_icon_name(
             Some("view-fullscreen-symbolic"),
             gtk::IconSize::Menu,
         )));
-        video_zoom.style_context().add_class("flat");
-        video_zoom.set_tooltip_text(Some(
-            "Expand video · Double-click the video to expand or restore",
+        media_zoom.style_context().add_class("flat");
+        media_zoom.set_tooltip_text(Some(
+            "Expand preview · Double-click the image or video to expand or restore",
         ));
-        video_zoom.set_no_show_all(true);
-        header.pack_end(&video_zoom, false, false, 0);
-        video_zoom.connect_toggled(|button| {
+        media_zoom.set_no_show_all(true);
+        header.pack_end(&media_zoom, false, false, 0);
+        media_zoom.connect_toggled(|button| {
             let (icon, tooltip) = if button.is_active() {
                 (
                     "view-restore-symbolic",
-                    "Restore split size · Double-click the video to restore",
+                    "Restore split size · Double-click the image or video to restore",
                 )
             } else {
                 (
                     "view-fullscreen-symbolic",
-                    "Expand video · Double-click the video to expand or restore",
+                    "Expand preview · Double-click the image or video to expand or restore",
                 )
             };
             button.set_image(Some(&gtk::Image::from_icon_name(
@@ -112,22 +113,31 @@ impl Preview {
             root,
             header,
             close,
-            video_zoom,
+            media_zoom,
             title,
             body,
             current: RefCell::new(None),
             player: RefCell::new(None),
+            image_aspect: Cell::new(None),
             controls: RefCell::new(None),
             paused: Cell::new(false),
             seeking: Cell::new(false),
             missing_plugins: RefCell::new(Vec::new()),
         });
+        let weak = Rc::downgrade(&p);
+        p.media_zoom.connect_toggled(move |_| {
+            if let Some(p) = weak.upgrade() {
+                // A portrait image can change scale without changing the pane width.
+                p.body.queue_draw();
+            }
+        });
         p.clear();
         p
     }
     fn reset(&self) {
-        self.video_zoom.set_active(false);
-        self.video_zoom.hide();
+        self.media_zoom.set_active(false);
+        self.media_zoom.hide();
+        self.image_aspect.set(None);
         if let Some(player) = self.player.borrow_mut().take() {
             let _ = player.set_state(gst::State::Null);
         }
@@ -193,7 +203,7 @@ impl Preview {
             }
         }
     }
-    fn show_image(&self, path: &Path) -> Result<()> {
+    fn show_image(self: &Rc<Self>, path: &Path) -> Result<()> {
         let (_, width, height) =
             gdk_pixbuf::Pixbuf::file_info(path).context("Unsupported image")?;
         ensure!(
@@ -201,16 +211,19 @@ impl Preview {
             "Image exceeds 80 megapixels"
         );
         let pixbuf = gdk_pixbuf::Pixbuf::from_file(path)?;
+        self.image_aspect
+            .set(Some(pixbuf.width() as f64 / pixbuf.height() as f64));
         let area = gtk::DrawingArea::new();
         area.set_hexpand(true);
         area.set_vexpand(true);
         area.set_size_request(1, 1);
+        let weak = Rc::downgrade(self);
         area.connect_draw(move |area, cr| {
             let w = area.allocated_width() as f64;
             let h = area.allocated_height() as f64;
-            let scale = (w / pixbuf.width() as f64)
-                .min(h / pixbuf.height() as f64)
-                .min(1.0);
+            let fit = (w / pixbuf.width() as f64).min(h / pixbuf.height() as f64);
+            let expanded = weak.upgrade().is_some_and(|p| p.media_zoom.is_active());
+            let scale = if expanded { fit } else { fit.min(1.0) };
             let _ = cr.save();
             cr.translate(
                 (w - pixbuf.width() as f64 * scale) / 2.0,
@@ -222,7 +235,9 @@ impl Preview {
             let _ = cr.restore();
             glib::Propagation::Proceed
         });
-        self.body.pack_start(&area, true, true, 0);
+        self.body
+            .pack_start(&self.media_clicks(&area), true, true, 0);
+        self.media_zoom.show();
         Ok(())
     }
     fn show_text(&self, path: &Path, line: Option<u32>, column: Option<u32>) -> Result<()> {
@@ -270,6 +285,27 @@ impl Preview {
         }
         Ok(())
     }
+    fn media_clicks(self: &Rc<Self>, widget: &impl IsA<gtk::Widget>) -> gtk::EventBox {
+        // Share the gesture between images and videos. An input-only EventBox
+        // catches clicks even if gtksink consumes its own navigation events.
+        let clicks = gtk::EventBox::new();
+        clicks.set_visible_window(false);
+        clicks.set_above_child(true);
+        clicks.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
+        clicks.add(widget);
+        let weak = Rc::downgrade(self);
+        clicks.connect_button_press_event(move |_, event| {
+            if event.button() == 1
+                && event.event_type() == gdk::EventType::DoubleButtonPress
+                && let Some(p) = weak.upgrade()
+            {
+                p.media_zoom.set_active(!p.media_zoom.is_active());
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        clicks
+    }
     fn show_video(self: &Rc<Self>, path: &Path) -> Result<()> {
         let player = gst::ElementFactory::make("playbin")
             .build()
@@ -280,25 +316,9 @@ impl Preview {
         let widget = sink.property::<gtk::Widget>("widget");
         widget.set_hexpand(true);
         widget.set_vexpand(true);
-        // An input-only EventBox above gtksink receives clicks even if the sink
-        // consumes its own navigation events. Playback controls remain outside.
-        let clicks = gtk::EventBox::new();
-        clicks.set_visible_window(false);
-        clicks.set_above_child(true);
-        clicks.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
-        clicks.add(&widget);
-        let weak = Rc::downgrade(self);
-        clicks.connect_button_press_event(move |_, event| {
-            if event.button() == 1
-                && event.event_type() == gdk::EventType::DoubleButtonPress
-                && let Some(p) = weak.upgrade()
-            {
-                p.video_zoom.set_active(!p.video_zoom.is_active());
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        self.body.pack_start(&clicks, true, true, 0);
+        // Playback controls stay outside the double-click target.
+        self.body
+            .pack_start(&self.media_clicks(&widget), true, true, 0);
         player.set_property("video-sink", &sink);
         player.set_property("uri", gio::File::for_path(path).uri());
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -334,10 +354,13 @@ impl Preview {
         self.paused.set(false);
         self.controls.replace(Some((pause, seek, time)));
         self.player.replace(Some(player));
-        self.video_zoom.show();
+        self.media_zoom.show();
         Ok(())
     }
-    pub fn video_geometry(&self) -> (f64, i32) {
+    pub fn media_geometry(&self) -> (f64, i32) {
+        if let Some(aspect) = self.image_aspect.get() {
+            return (aspect, self.body.allocated_height().max(1));
+        }
         let player = self.player.borrow();
         let Some(player) = player.as_ref() else {
             return (16. / 9., 1);

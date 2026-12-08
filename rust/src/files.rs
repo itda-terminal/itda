@@ -1,12 +1,13 @@
 use crate::preview::{Kind, Prepared, Preview};
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use gtk::prelude::*;
 use itda::{
     links::FileLink,
-    transport::{self, Job, RemoteFile, Session},
+    transport::{self, Job, RemoteFile, Session, UploadPlan},
 };
 use std::{
     cell::{Cell, RefCell},
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, mpsc},
     thread::JoinHandle,
@@ -19,6 +20,9 @@ enum Event {
     Preview(u64, Result<(RemoteFile, Option<Prepared>), String>),
     Progress(u64, u64, u64),
     Downloaded(u64, Result<String, String>),
+    UploadPrepared(u64, Result<UploadPlan, String>),
+    UploadProgress(u64, usize, usize, String, u64, u64),
+    Uploaded(u64, String, usize, usize, Result<(), String>),
 }
 pub struct Files {
     pub root: gtk::Box,
@@ -31,8 +35,12 @@ pub struct Files {
     tree: gtk::TreeView,
     store: gtk::ListStore,
     status: gtk::Label,
+    download_status: gtk::Label,
+    download_name: RefCell<String>,
     progress: gtk::ProgressBar,
     download: gtk::Button,
+    upload: gtk::Button,
+    upload_hint: gtk::Label,
     cancel: gtk::Button,
     window: gtk::Window,
     session: Arc<Session>,
@@ -42,9 +50,13 @@ pub struct Files {
     list_generation: Cell<u64>,
     preview_generation: Cell<u64>,
     download_generation: Cell<u64>,
+    upload_generation: Cell<u64>,
     list_job: RefCell<Option<Job>>,
     preview_job: RefCell<Option<Job>>,
     download_job: RefCell<Option<Job>>,
+    upload_job: RefCell<Option<Job>>,
+    directory_ready: Cell<bool>,
+    drop_directory: RefCell<Option<String>>,
     send: mpsc::Sender<Event>,
     recv: mpsc::Receiver<Event>,
     workers: RefCell<Vec<JoinHandle<()>>>,
@@ -67,16 +79,32 @@ impl Files {
         path.set_text("~");
         path.set_hexpand(true);
         path.set_tooltip_text(Some("Remote path · Enter to open"));
-        let download = gtk::Button::with_label("Download");
-        download.set_sensitive(false);
+        let download = download_button();
+        let upload = gtk::Button::with_label("Upload…");
+        upload.set_image(Some(&gtk::Image::from_icon_name(
+            Some("go-up-symbolic"),
+            gtk::IconSize::Menu,
+        )));
+        upload.set_always_show_image(true);
         let cancel = gtk::Button::with_label("Cancel");
+        cancel.set_tooltip_text(Some("Cancel the current transfer"));
+        cancel.set_no_show_all(true);
         cancel.set_sensitive(false);
         toolbar.pack_start(&up, false, false, 0);
         toolbar.pack_start(&refresh, false, false, 0);
         toolbar.pack_start(&path, true, true, 0);
         toolbar.pack_start(&hidden, false, false, 0);
-        toolbar.pack_end(&cancel, false, false, 0);
-        toolbar.pack_end(&download, false, false, 0);
+        let upload_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        upload_row.style_context().add_class("toolbar");
+        upload_row.pack_start(&upload, false, false, 0);
+        let upload_hint = gtk::Label::new(Some("Connect to upload files"));
+        upload_hint.set_xalign(0.);
+        upload_hint.set_hexpand(true);
+        upload_hint.set_ellipsize(pango::EllipsizeMode::Middle);
+        upload_hint.style_context().add_class("status");
+        upload_row.pack_start(&upload_hint, true, true, 0);
+        upload_row.pack_end(&cancel, false, false, 0);
+        upload_row.pack_end(&download, false, false, 0);
         let store = gtk::ListStore::new(&[
             String::static_type(),
             String::static_type(),
@@ -109,15 +137,26 @@ impl Files {
         let preview_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         preview_panel.set_size_request(240, -1);
         preview_panel.pack_start(&preview.root, true, true, 0);
-        let preview_download =
-            gtk::Button::from_icon_name(Some("document-save-symbolic"), gtk::IconSize::Menu);
-        preview_download.style_context().add_class("flat");
-        preview_download.set_tooltip_text(Some("Download the previewed file"));
-        preview_download.set_sensitive(false);
-        preview.header.pack_end(&preview_download, false, false, 0);
-        let preview_cancel = gtk::Button::with_label("Cancel download");
+        // Keep the file action below its title, outside the compact zoom/close header.
+        let actions = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        actions.style_context().add_class("download-actions");
+        let action_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let preview_download = download_button();
+        preview_download
+            .style_context()
+            .add_class("suggested-action");
+        action_row.pack_start(&preview_download, true, true, 0);
+        let preview_cancel = gtk::Button::with_label("Cancel");
+        preview_cancel.set_tooltip_text(Some("Cancel the current transfer"));
         preview_cancel.set_no_show_all(true);
-        preview.header.pack_end(&preview_cancel, false, false, 0);
+        action_row.pack_end(&preview_cancel, false, false, 0);
+        actions.pack_start(&action_row, false, false, 0);
+        let download_hint = gtk::Label::new(Some("Save to this computer"));
+        download_hint.style_context().add_class("status");
+        download_hint.set_xalign(0.);
+        actions.pack_start(&download_hint, false, false, 0);
+        preview.root.pack_start(&actions, false, false, 0);
+        preview.root.reorder_child(&actions, 1);
         let group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
         group.add_widget(&preview.header);
         for column in tree.columns() {
@@ -132,7 +171,13 @@ impl Files {
         let progress = gtk::ProgressBar::new();
         progress.set_no_show_all(true);
         progress.hide();
+        let download_status = gtk::Label::new(None);
+        download_status.set_xalign(0.);
+        download_status.set_ellipsize(pango::EllipsizeMode::Middle);
+        download_status.style_context().add_class("status");
+        download_status.set_no_show_all(true);
         let preview_status = gtk::Label::new(None);
+        preview_status.set_no_show_all(true);
         preview_status.set_xalign(0.);
         preview_status.set_ellipsize(pango::EllipsizeMode::Middle);
         preview_status.style_context().add_class("status");
@@ -140,8 +185,16 @@ impl Files {
         preview_progress.set_no_show_all(true);
         preview_panel.pack_end(&preview_status, false, false, 3);
         preview_panel.pack_end(&preview_progress, false, false, 0);
-        status
+        download_status
             .bind_property("label", &preview_status, "label")
+            .sync_create()
+            .build();
+        download_status
+            .bind_property("tooltip-text", &preview_status, "tooltip-text")
+            .sync_create()
+            .build();
+        download_status
+            .bind_property("visible", &preview_status, "visible")
             .sync_create()
             .build();
         progress
@@ -166,9 +219,11 @@ impl Files {
         toolbar.show_all();
         toolbar.set_no_show_all(true);
         toolbar.hide();
+        root.pack_start(&upload_row, false, false, 0);
         root.pack_start(&scroll, true, true, 0);
         root.pack_end(&status, false, false, 3);
         root.pack_end(&progress, false, false, 0);
+        root.pack_end(&download_status, false, false, 3);
         let (send, recv) = mpsc::channel();
         let f = Rc::new(Self {
             root,
@@ -181,8 +236,12 @@ impl Files {
             tree,
             store,
             status,
+            download_status,
+            download_name: RefCell::new(String::new()),
             progress,
             download,
+            upload,
+            upload_hint,
             cancel,
             window: window.clone(),
             session,
@@ -192,9 +251,13 @@ impl Files {
             list_generation: Cell::new(0),
             preview_generation: Cell::new(0),
             download_generation: Cell::new(0),
+            upload_generation: Cell::new(0),
             list_job: RefCell::new(None),
             preview_job: RefCell::new(None),
             download_job: RefCell::new(None),
+            upload_job: RefCell::new(None),
+            directory_ready: Cell::new(false),
+            drop_directory: RefCell::new(None),
             send,
             recv,
             workers: RefCell::new(vec![]),
@@ -257,12 +320,11 @@ impl Files {
                 if let Some((model, iter)) = selection.selected() {
                     let index = model.value(&iter, 2).get::<u32>().unwrap_or(u32::MAX) as usize;
                     let file = f.entries.borrow().get(index).cloned();
-                    f.download.set_sensitive(
-                        file.as_ref().is_some_and(|f| !f.attrs.is_dir())
-                            && f.download_job.borrow().is_none(),
-                    );
                     f.selected.replace(file);
+                } else {
+                    f.selected.borrow_mut().take();
                 }
+                f.update_download_actions();
             }
         });
         let weak = Rc::downgrade(&f);
@@ -278,9 +340,17 @@ impl Files {
             }
         });
         let weak = Rc::downgrade(&f);
+        f.upload.connect_clicked(move |_| {
+            if let Some(f) = weak.upgrade() {
+                f.choose_upload();
+            }
+        });
+        f.install_upload_drop(&f.root.clone().upcast());
+        f.install_upload_drop(&f.tree.clone().upcast());
+        let weak = Rc::downgrade(&f);
         f.preview_download.connect_clicked(move |_| {
             if let Some(f) = weak.upgrade() {
-                // Browsing another row must not change what the preview's Save button downloads.
+                // Browsing another row must not change the preview's download target.
                 let file = f.preview_file.borrow().clone();
                 if let Some(file) = file {
                     f.download_file(file);
@@ -295,11 +365,13 @@ impl Files {
         });
         let weak = Rc::downgrade(&f);
         f.cancel.connect_clicked(move |_| {
-            if let Some(f) = weak.upgrade()
-                && let Some(job) = f.download_job.borrow().as_ref()
-            {
-                job.cancel();
-                f.status.set_text("Cancelling download…");
+            if let Some(f) = weak.upgrade() {
+                for active in [&f.download_job, &f.upload_job] {
+                    if let Some(job) = active.borrow().as_ref() {
+                        job.cancel();
+                    }
+                }
+                f.set_download_status("Cancelling transfer…");
             }
         });
         let weak = Rc::downgrade(&f);
@@ -313,6 +385,7 @@ impl Files {
             f.poll();
             glib::ControlFlow::Continue
         });
+        f.update_download_actions();
         f
     }
     fn file_at(&self, path: &gtk::TreePath) -> Option<RemoteFile> {
@@ -327,10 +400,15 @@ impl Files {
             if ready {
                 self.list(".".into());
             } else {
+                self.directory_ready.set(false);
+                if let Some(job) = self.upload_job.borrow().as_ref() {
+                    job.cancel();
+                }
                 self.status
                     .set_text("SSH disconnected. Reconnect to browse files.");
             }
         }
+        self.update_download_actions();
     }
     pub fn list(self: &Rc<Self>, path: String) {
         if !self.ready.get() {
@@ -344,6 +422,8 @@ impl Files {
         self.list_generation.set(generation);
         let job = self.session.job();
         self.list_job.replace(Some(job.clone()));
+        self.directory_ready.set(false);
+        self.update_download_actions();
         self.status.set_text("Loading remote folder…");
         let session = self.session.clone();
         let send = self.send.clone();
@@ -360,7 +440,7 @@ impl Files {
         }
         self.preview.clear();
         self.preview_file.borrow_mut().take();
-        self.preview_download.set_sensitive(false);
+        self.update_download_actions();
         self.preview_panel.hide();
         self.status.set_text("Preview closed.");
     }
@@ -419,8 +499,7 @@ impl Files {
         self.preview.loading(&path);
         self.preview_panel.show();
         self.status.set_text(&format!("Loading {path}…"));
-        self.selected.borrow_mut().take();
-        self.download.set_sensitive(false);
+        // The list action continues to follow the highlighted row while the preview loads.
         let job = self.session.job();
         self.preview_job.replace(Some(job.clone()));
         let session = self.session.clone();
@@ -456,6 +535,227 @@ impl Files {
             let _ = send.send(Event::Preview(generation, result));
         }));
     }
+    fn transfer_busy(&self) -> bool {
+        self.download_job.borrow().is_some() || self.upload_job.borrow().is_some()
+    }
+    fn can_upload(&self) -> bool {
+        self.alive.get() && self.ready.get() && self.directory_ready.get() && !self.transfer_busy()
+    }
+    fn choose_upload(self: &Rc<Self>) {
+        if !self.can_upload() {
+            return;
+        }
+        let directory = self.directory.borrow().clone();
+        let dialog = gtk::FileChooserDialog::new(
+            Some("Upload files to the server"),
+            Some(&self.window),
+            gtk::FileChooserAction::Open,
+        );
+        dialog.set_select_multiple(true);
+        dialog.set_local_only(true);
+        dialog.add_buttons(&[
+            ("Cancel", gtk::ResponseType::Cancel),
+            ("Upload", gtk::ResponseType::Accept),
+        ]);
+        let target = gtk::Label::new(Some(&format!(
+            "Destination: {}:{directory}",
+            self.session.host.name
+        )));
+        target.set_xalign(0.);
+        target.set_line_wrap(true);
+        target.set_line_wrap_mode(pango::WrapMode::WordChar);
+        target.show();
+        dialog.set_extra_widget(&target);
+        let response = dialog.run();
+        let sources = dialog.filenames();
+        dialog.close();
+        if response == gtk::ResponseType::Accept {
+            self.queue_upload(sources, directory);
+        }
+    }
+    fn install_upload_drop(self: &Rc<Self>, widget: &gtk::Widget) {
+        widget.drag_dest_set(
+            gtk::DestDefaults::empty(),
+            &[gtk::TargetEntry::new(
+                "text/uri-list",
+                gtk::TargetFlags::empty(),
+                0,
+            )],
+            gdk::DragAction::COPY,
+        );
+        let weak = Rc::downgrade(self);
+        widget.connect_drag_motion(move |widget, context, _, _, time| {
+            let allowed = weak.upgrade().is_some_and(|f| f.can_upload())
+                && widget.drag_dest_find_target(context, None).is_some()
+                && context.actions().contains(gdk::DragAction::COPY);
+            if allowed {
+                widget.drag_highlight();
+            } else {
+                widget.drag_unhighlight();
+            }
+            context.drag_status(
+                if allowed {
+                    gdk::DragAction::COPY
+                } else {
+                    gdk::DragAction::empty()
+                },
+                time,
+            );
+            true
+        });
+        widget.connect_drag_leave(|widget, _, _| widget.drag_unhighlight());
+        let weak = Rc::downgrade(self);
+        widget.connect_drag_drop(move |widget, context, _, _, time| {
+            widget.drag_unhighlight();
+            if let Some(f) = weak.upgrade()
+                && f.can_upload()
+                && let Some(target) = widget.drag_dest_find_target(context, None)
+                && context.actions().contains(gdk::DragAction::COPY)
+            {
+                f.drop_directory.replace(Some(f.directory.borrow().clone()));
+                widget.drag_get_data(context, &target, time);
+                return true;
+            }
+            context.drag_finish(false, false, time);
+            true
+        });
+        let weak = Rc::downgrade(self);
+        widget.connect_drag_data_received(move |widget, context, _, _, data, _, time| {
+            widget.stop_signal_emission_by_name("drag-data-received");
+            let accepted = weak.upgrade().is_some_and(|f| {
+                let directory = f.drop_directory.borrow_mut().take();
+                match (directory, local_drop_paths(&data.uris())) {
+                    (Some(directory), Ok(paths)) => f.queue_upload(paths, directory),
+                    (_, Err(error)) => {
+                        if !f.transfer_busy() {
+                            f.set_download_status(&format!("Cannot upload: {error:#}"));
+                        }
+                        false
+                    }
+                    _ => false,
+                }
+            });
+            context.drag_finish(accepted, false, time);
+        });
+    }
+    fn queue_upload(self: &Rc<Self>, sources: Vec<PathBuf>, directory: String) -> bool {
+        if !self.can_upload() || sources.is_empty() {
+            return false;
+        }
+        let generation = self.upload_generation.get() + 1;
+        self.upload_generation.set(generation);
+        let job = self.session.job();
+        self.upload_job.replace(Some(job.clone()));
+        self.update_download_actions();
+        self.progress.set_fraction(0.);
+        self.progress.show();
+        self.set_download_status(&format!(
+            "Checking {} files for upload to {}:{directory}…",
+            sources.len(),
+            self.session.host.name
+        ));
+        let session = self.session.clone();
+        let send = self.send.clone();
+        self.workers.borrow_mut().push(std::thread::spawn(move || {
+            let result = (|| session.sftp(job)?.plan_upload(&sources, &directory))()
+                .map_err(|e| format!("{e:#}"));
+            let _ = send.send(Event::UploadPrepared(generation, result));
+        }));
+        true
+    }
+    fn confirm_upload(&self, plan: &UploadPlan) -> bool {
+        let conflicts: Vec<_> = plan.files.iter().filter(|file| file.replace).collect();
+        if conflicts.is_empty() {
+            return true;
+        }
+        let dialog = gtk::MessageDialog::new(
+            Some(&self.window),
+            gtk::DialogFlags::MODAL,
+            gtk::MessageType::Question,
+            gtk::ButtonsType::None,
+            "Replace existing files?",
+        );
+        let names = conflicts
+            .iter()
+            .take(6)
+            .map(|file| file.name.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let extra = if conflicts.len() > 6 {
+            format!("\n… and {} more", conflicts.len() - 6)
+        } else {
+            String::new()
+        };
+        dialog.format_secondary_text(Some(&format!(
+            "{} existing files in {}:{} will be replaced:\n\n{names}{extra}\n\nOther selected files will be uploaded as new files.",
+            conflicts.len(), self.session.host.name, plan.directory,
+        )));
+        dialog.add_buttons(&[
+            ("Cancel", gtk::ResponseType::Cancel),
+            ("Replace", gtk::ResponseType::Accept),
+        ]);
+        dialog.set_default_response(gtk::ResponseType::Cancel);
+        let response = dialog.run();
+        dialog.close();
+        response == gtk::ResponseType::Accept
+    }
+    fn start_upload(self: &Rc<Self>, generation: u64, plan: UploadPlan) {
+        let Some(job) = self.upload_job.borrow().clone() else {
+            return;
+        };
+        if !self.alive.get()
+            || !self.ready.get()
+            || job.check().is_err()
+            || !self.confirm_upload(&plan)
+            || !self.alive.get()
+            || !self.ready.get()
+            || job.check().is_err()
+        {
+            job.cancel();
+            self.upload_job.borrow_mut().take();
+            self.progress.hide();
+            self.set_download_status("Upload cancelled.");
+            self.update_download_actions();
+            return;
+        }
+        let session = self.session.clone();
+        let send = self.send.clone();
+        self.workers.borrow_mut().push(std::thread::spawn(move || {
+            let mut completed = 0;
+            let total_files = plan.files.len();
+            let result = (|| -> Result<()> {
+                let mut sftp = session.sftp(job.clone())?;
+                for (index, file) in plan.files.iter().enumerate() {
+                    job.check()?;
+                    let mut last = Instant::now() - Duration::from_secs(1);
+                    sftp.upload(&file.local, &file.remote, file.replace, |done, total| {
+                        if last.elapsed() >= Duration::from_millis(100) || done == total {
+                            let _ = send.send(Event::UploadProgress(
+                                generation,
+                                index,
+                                total_files,
+                                file.name.clone(),
+                                done,
+                                total,
+                            ));
+                            last = Instant::now();
+                        }
+                    })
+                    .with_context(|| format!("Could not upload {}", file.name))?;
+                    completed += 1;
+                }
+                Ok(())
+            })()
+            .map_err(|e| format!("{e:#}"));
+            let _ = send.send(Event::Uploaded(
+                generation,
+                plan.directory,
+                completed,
+                total_files,
+                result,
+            ));
+        }));
+    }
     fn download_selected(self: &Rc<Self>) {
         let Some(file) = self.selected.borrow().clone() else {
             return;
@@ -463,7 +763,7 @@ impl Files {
         self.download_file(file);
     }
     fn download_file(self: &Rc<Self>, file: RemoteFile) {
-        if self.download_job.borrow().is_some() {
+        if self.transfer_busy() || !self.alive.get() || !self.ready.get() || !file.attrs.is_file() {
             return;
         }
         let dialog = gtk::FileChooserDialog::new(
@@ -486,16 +786,18 @@ impl Files {
         let Some(destination) = destination else {
             return;
         };
+        if self.transfer_busy() || !self.alive.get() || !self.ready.get() {
+            return;
+        }
         let generation = self.download_generation.get() + 1;
         self.download_generation.set(generation);
         let job = self.session.job();
         self.download_job.replace(Some(job.clone()));
-        self.cancel.set_sensitive(true);
-        self.download.set_sensitive(false);
-        self.preview_download.set_sensitive(false);
+        self.download_name.replace(file.name.clone());
+        self.update_download_actions();
         self.progress.set_fraction(0.);
         self.progress.show();
-        self.status.set_text("Downloading…");
+        self.set_download_status(&format!("Downloading {}…", file.name));
         let session = self.session.clone();
         let send = self.send.clone();
         self.workers.borrow_mut().push(std::thread::spawn(move || {
@@ -521,12 +823,8 @@ impl Files {
                 Event::Selected(generation, file, navigate)
                     if generation == self.preview_generation.get() =>
                 {
-                    self.selected.replace(Some(file.clone()));
                     self.preview_file.replace(Some(file.clone()));
-                    self.preview_download
-                        .set_sensitive(self.download_job.borrow().is_none());
-                    self.download
-                        .set_sensitive(self.download_job.borrow().is_none());
+                    self.update_download_actions();
                     if navigate {
                         self.wanted.replace(Some(file.path.clone()));
                         if file.name.starts_with('.') {
@@ -546,12 +844,14 @@ impl Files {
                         Ok((path, files)) => {
                             self.directory.replace(path.clone());
                             self.path.set_text(&path);
+                            self.directory_ready.set(true);
                             self.status.set_text(&format!("{} items", files.len()));
                             self.entries.replace(files);
                             self.render_list();
                         }
                         Err(e) => self.status.set_text(&e),
                     }
+                    self.update_download_actions();
                 }
                 Event::Preview(generation, result)
                     if generation == self.preview_generation.get() =>
@@ -564,9 +864,7 @@ impl Files {
                                 self.list(file.path);
                                 continue;
                             }
-                            self.selected.replace(Some(file.clone()));
-                            self.download
-                                .set_sensitive(self.download_job.borrow().is_none());
+                            // A late preview result must not replace the user's list selection.
                             self.status.set_text(&file.path);
                             if let Some(prepared) = prepared {
                                 if let Err(e) = self.preview.show(prepared) {
@@ -590,8 +888,9 @@ impl Files {
                     } else {
                         done as f64 / total as f64
                     });
-                    self.status.set_text(&format!(
-                        "Downloading {} / {}",
+                    self.set_download_status(&format!(
+                        "Downloading {} · {} / {}",
+                        self.download_name.borrow(),
                         transport::display_size(Some(done)),
                         transport::display_size(Some(total))
                     ));
@@ -600,16 +899,74 @@ impl Files {
                     if generation == self.download_generation.get() =>
                 {
                     self.download_job.borrow_mut().take();
-                    self.cancel.set_sensitive(false);
-                    self.preview_download
-                        .set_sensitive(self.preview_file.borrow().is_some());
-                    self.download
-                        .set_sensitive(self.selected.borrow().is_some());
+                    self.update_download_actions();
                     self.progress.hide();
-                    self.status.set_text(&match result {
+                    self.set_download_status(&match result {
                         Ok(path) => format!("Saved to {path}"),
-                        Err(e) => e,
+                        Err(e) => format!("{}: {e}", self.download_name.borrow()),
                     });
+                }
+                Event::UploadPrepared(generation, result)
+                    if generation == self.upload_generation.get()
+                        && self.upload_job.borrow().is_some() =>
+                {
+                    match result {
+                        Ok(plan) => self.start_upload(generation, plan),
+                        Err(error) => {
+                            self.upload_job.borrow_mut().take();
+                            self.progress.hide();
+                            self.set_download_status(&format!("Cannot upload: {error}"));
+                            self.update_download_actions();
+                        }
+                    }
+                }
+                Event::UploadProgress(generation, index, count, name, done, total)
+                    if generation == self.upload_generation.get()
+                        && self.upload_job.borrow().is_some() =>
+                {
+                    let fraction = if total == 0 {
+                        0.
+                    } else {
+                        done as f64 / total as f64
+                    };
+                    self.progress
+                        .set_fraction((index as f64 + fraction) / count.max(1) as f64);
+                    let cancelling = self
+                        .upload_job
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|job| job.check().is_err());
+                    self.set_download_status(&if cancelling {
+                        "Cancelling transfer…".into()
+                    } else {
+                        format!(
+                            "Uploading {name} ({} / {count}) · {} / {}",
+                            index + 1,
+                            transport::display_size(Some(done)),
+                            transport::display_size(Some(total))
+                        )
+                    });
+                }
+                Event::Uploaded(generation, directory, completed, count, result)
+                    if generation == self.upload_generation.get()
+                        && self.upload_job.borrow().is_some() =>
+                {
+                    self.upload_job.borrow_mut().take();
+                    self.progress.hide();
+                    self.set_download_status(&match result {
+                        Ok(()) => format!(
+                            "Uploaded {completed} files to {}:{directory}",
+                            self.session.host.name
+                        ),
+                        Err(error) => format!(
+                            "Uploaded {completed} of {count} files to {}:{directory}. {error}",
+                            self.session.host.name
+                        ),
+                    });
+                    if self.ready.get() && *self.directory.borrow() == directory {
+                        self.refresh();
+                    }
+                    self.update_download_actions();
                 }
                 _ => (),
             }
@@ -617,18 +974,79 @@ impl Files {
         self.preview.tick();
         self.workers.borrow_mut().retain_mut(|w| !w.is_finished());
     }
+    fn set_download_status(&self, message: &str) {
+        self.download_status.set_text(message);
+        self.download_status.set_tooltip_text(Some(message));
+        self.download_status.show();
+    }
+    fn update_download_actions(&self) {
+        let busy = self.transfer_busy();
+        self.cancel.set_sensitive(busy);
+        self.cancel.set_visible(busy);
+        self.upload.set_sensitive(self.can_upload());
+        let hint = if !self.alive.get() || !self.ready.get() {
+            "Connect to upload files".into()
+        } else if busy {
+            "Wait for the current transfer, or cancel it".into()
+        } else if !self.directory_ready.get() {
+            "Open a remote folder to upload files".into()
+        } else {
+            format!(
+                "Drop files here to upload to {}:{}",
+                self.session.host.name,
+                self.directory.borrow()
+            )
+        };
+        self.upload_hint.set_text(&hint);
+        self.upload_hint.set_tooltip_text(Some(&hint));
+        self.upload.set_tooltip_text(Some(&hint));
+        for (button, file, empty_hint) in [
+            (&self.download, &self.selected, "Select a file to download"),
+            (
+                &self.preview_download,
+                &self.preview_file,
+                "Open a file to download",
+            ),
+        ] {
+            let file = file.borrow();
+            let available = self.alive.get() && self.ready.get();
+            button.set_sensitive(
+                available && !busy && file.as_ref().is_some_and(|f| f.attrs.is_file()),
+            );
+            let hint = if !available {
+                "Connect to the host to download files".into()
+            } else if busy {
+                "Wait for the current transfer, or cancel it".into()
+            } else if let Some(file) = file.as_ref() {
+                if file.attrs.is_file() {
+                    format!("Download {} to this computer", file.name)
+                } else {
+                    "Select a regular file; folders cannot be downloaded".into()
+                }
+            } else {
+                empty_hint.into()
+            };
+            button.set_tooltip_text(Some(&hint));
+        }
+    }
     pub fn shutdown(&self) {
         if !self.alive.replace(false) {
             return;
         }
-        for job in [&self.list_job, &self.preview_job, &self.download_job] {
+        for job in [
+            &self.list_job,
+            &self.preview_job,
+            &self.download_job,
+            &self.upload_job,
+        ] {
             if let Some(j) = job.borrow_mut().take() {
                 j.cancel();
             }
         }
         self.preview.clear();
+        self.drop_directory.borrow_mut().take();
         self.preview_file.borrow_mut().take();
-        self.preview_download.set_sensitive(false);
+        self.update_download_actions();
         self.preview_panel.hide();
     }
     pub fn refresh(self: &Rc<Self>) {
@@ -678,13 +1096,7 @@ impl Files {
                 self.selected.replace(Some(file.clone()));
             }
         }
-        self.download.set_sensitive(
-            self.selected
-                .borrow()
-                .as_ref()
-                .is_some_and(|f| !f.attrs.is_dir())
-                && self.download_job.borrow().is_none(),
-        );
+        self.update_download_actions();
         self.updating.set(false);
     }
     pub fn join(&self) {
@@ -697,5 +1109,435 @@ impl Drop for Files {
     fn drop(&mut self) {
         self.shutdown();
         self.join();
+    }
+}
+
+fn local_drop_paths(uris: &[glib::GString]) -> Result<Vec<PathBuf>> {
+    ensure!(!uris.is_empty(), "Drop files from your local file manager");
+    uris.iter()
+        .map(|uri| {
+            let (path, host) =
+                glib::filename_from_uri(uri).context("Only local files can be uploaded")?;
+            ensure!(
+                host.is_none_or(|host| host.is_empty() || host.eq_ignore_ascii_case("localhost")),
+                "Only files on this computer can be uploaded"
+            );
+            ensure!(path.is_absolute(), "A local file needs an absolute path");
+            Ok(path)
+        })
+        .collect()
+}
+
+fn download_button() -> gtk::Button {
+    let button = gtk::Button::with_label("Download");
+    button.set_image(Some(&gtk::Image::from_icon_name(
+        Some("folder-download-symbolic"),
+        gtk::IconSize::Menu,
+    )));
+    button.set_always_show_image(true);
+    button.set_sensitive(false);
+    button
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use itda::{hosts::Host, transport::Attrs};
+
+    #[test]
+    fn dropped_uris_preserve_names_and_reject_nonlocal_sources() {
+        let name = PathBuf::from("/tmp/영상 with spaces;$.MOV");
+        let uri = glib::filename_to_uri(&name, None).unwrap();
+        assert_eq!(local_drop_paths(&[uri]).unwrap(), vec![name]);
+        assert_eq!(
+            local_drop_paths(&["file://localhost/tmp/a%20b".into()]).unwrap(),
+            vec![PathBuf::from("/tmp/a b")]
+        );
+        for uri in [
+            "https://example.com/a",
+            "sftp://server/a",
+            "file://other-server/tmp/a",
+            "not-a-uri",
+        ] {
+            assert!(local_drop_paths(&[uri.into()]).is_err());
+        }
+        assert!(local_drop_paths(&[]).is_err());
+    }
+
+    fn settle() {
+        let until = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < until {
+            while glib::MainContext::default().pending() {
+                glib::MainContext::default().iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn snapshot(window: &gtk::Window, name: &str) {
+        if let Some(directory) = std::env::var_os("ITDA_UI_SCREENSHOTS") {
+            let directory = std::path::PathBuf::from(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            // Render GTK's current widget tree; an Xvfb window buffer can lag after dialogs.
+            let width = window.allocated_width();
+            let height = window.allocated_height();
+            let surface =
+                gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, width, height)
+                    .unwrap();
+            window.draw(&gtk::cairo::Context::new(&surface).unwrap());
+            gdk::pixbuf_get_from_surface(&surface, 0, 0, width, height)
+                .unwrap()
+                .savev(directory.join(name), "png", &[])
+                .unwrap();
+        }
+    }
+
+    fn assert_download_target(button: &gtk::Button, expected: &str) {
+        let observed = Rc::new(RefCell::new(None));
+        let result = observed.clone();
+        glib::idle_add_local_once(move || {
+            for window in gtk::Window::list_toplevels() {
+                if let Ok(dialog) = window.downcast::<gtk::FileChooserDialog>() {
+                    result.replace(dialog.current_name().map(|name| name.to_string()));
+                    dialog.response(gtk::ResponseType::Cancel);
+                }
+            }
+        });
+        button.emit_clicked();
+        assert_eq!(observed.borrow().as_deref(), Some(expected));
+    }
+
+    // Called by the single ignored GTK test, after GTK is initialized on its thread.
+    pub(crate) fn download_actions_follow_their_file_and_fit_a_narrow_preview() {
+        let css = gtk::CssProvider::new();
+        css.load_from_data(include_bytes!("../assets/style.css"))
+            .unwrap();
+        gtk::StyleContext::add_provider_for_screen(
+            &gdk::Screen::default().unwrap(),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        window.set_default_size(240, 460);
+        let session = Session::new(Host::new("UI fixture", "itda-ui-test.invalid")).unwrap();
+        let files = Files::new(&window, session);
+        let preview_cancel = files
+            .preview_download
+            .parent()
+            .unwrap()
+            .downcast::<gtk::Box>()
+            .unwrap()
+            .children()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().as_deref() == Some("Cancel"))
+            .unwrap();
+        window.add(&files.preview_panel);
+        window.show_all();
+        files.preview_panel.show();
+        files.ready.set(true); // Fixture events below never start an SSH connection.
+        let file = |name: &str, permissions| RemoteFile {
+            name: name.into(),
+            path: format!("/remote/{name}"),
+            attrs: Attrs {
+                size: Some(4096),
+                permissions: Some(permissions),
+                ..Attrs::default()
+            },
+        };
+        let previewed = file("experiment-results-with-a-long-filename.txt", 0o100644);
+        let selected = file("another-file.txt", 0o100644);
+        let folder = file("results", 0o040755);
+        files
+            .entries
+            .replace(vec![previewed.clone(), selected.clone(), folder]);
+        files.render_list();
+        files
+            .tree
+            .selection()
+            .select_path(&gtk::TreePath::from_indicesv(&[1]));
+        files.preview.loading(&previewed.name);
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cache.path().join("preview"),
+            "Experiment results\n\nRun 01: complete\nRun 02: complete\n",
+        )
+        .unwrap();
+        files
+            .send
+            .send(Event::Selected(0, previewed.clone(), false))
+            .unwrap();
+        files
+            .send
+            .send(Event::Preview(
+                0,
+                Ok((
+                    previewed.clone(),
+                    Some(Prepared {
+                        cache,
+                        name: previewed.name.clone(),
+                        kind: Kind::Text,
+                        line: None,
+                        column: None,
+                    }),
+                )),
+            ))
+            .unwrap();
+        files.poll();
+        settle();
+        assert!(files.preview_download.is_mapped() && files.preview_download.is_sensitive());
+        assert!(!files.cancel.get_visible() && !preview_cancel.is_mapped());
+        assert!(
+            window.allocated_width() <= 242,
+            "Actions must fit the 240px panel"
+        );
+        assert!(files.preview_download.allocated_height() >= 32);
+        snapshot(&window, "download-240px.png");
+        // A late preview result must not redirect the selected-file action.
+        assert_download_target(&files.download, &selected.name);
+        assert_download_target(&files.preview_download, &previewed.name);
+        assert!(files.download_job.borrow().is_none());
+
+        let job = files.session.job();
+        files.download_job.replace(Some(job.clone()));
+        files.download_name.replace(previewed.name.clone());
+        files.cancel.set_sensitive(true);
+        files.progress.show();
+        files.update_download_actions();
+        files.send.send(Event::Progress(0, 2048, 4096)).unwrap();
+        files.poll();
+        files.status.set_text("Loading another folder…");
+        assert!(files.download_status.text().contains(&previewed.name));
+        assert_eq!(files.progress.fraction(), 0.5);
+        assert!(!files.download.is_sensitive() && !files.preview_download.is_sensitive());
+        // The list toolbar is not mounted in this preview-only fixture.
+        assert!(files.cancel.get_visible());
+        settle();
+        assert!(preview_cancel.is_mapped());
+        assert!(
+            window.allocated_width() <= 242,
+            "Cancel must fit beside Download"
+        );
+        snapshot(&window, "download-active-240px.png");
+        files
+            .tree
+            .selection()
+            .select_path(&gtk::TreePath::from_indicesv(&[2]));
+        preview_cancel.emit_clicked();
+        assert!(job.check().is_err());
+        files
+            .send
+            .send(Event::Downloaded(0, Err("Cancelled".into())))
+            .unwrap();
+        files.poll();
+        assert!(
+            !files.download.is_sensitive(),
+            "Folders must stay disabled after a transfer"
+        );
+        assert!(files.preview_download.is_sensitive());
+        assert!(!files.cancel.get_visible() && !files.progress.get_visible());
+        assert!(!preview_cancel.is_mapped());
+        files
+            .tree
+            .selection()
+            .select_path(&gtk::TreePath::from_indicesv(&[1]));
+        assert!(files.download.is_sensitive());
+        files.tree.selection().unselect_all();
+        assert!(!files.download.is_sensitive());
+        files.set_ready(false);
+        assert!(!files.preview_download.is_sensitive());
+        files.ready.set(true);
+        files.update_download_actions();
+        files
+            .send
+            .send(Event::Downloaded(0, Ok("/local/experiment.txt".into())))
+            .unwrap();
+        files.poll();
+        window.resize(420, 460);
+        settle();
+        snapshot(&window, "download-complete-420px.png");
+        files.close_preview();
+        assert!(!files.preview_download.is_sensitive());
+        files
+            .send
+            .send(Event::Selected(0, previewed, false))
+            .unwrap();
+        files.poll();
+        assert!(
+            !files.preview_download.is_sensitive(),
+            "A stale event cannot reopen a closed file"
+        );
+        files.shutdown();
+        window.close();
+    }
+
+    pub(crate) fn upload_actions_choose_confirm_cancel_and_ignore_stale_events() {
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        window.set_default_size(700, 420);
+        let files = Files::new(
+            &window,
+            Session::new(Host::new("UI fixture", "itda-ui-test.invalid")).unwrap(),
+        );
+        let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        layout.pack_start(&files.navigation, false, false, 0);
+        layout.pack_start(&files.root, true, true, 0);
+        window.add(&layout);
+        window.show_all();
+        files.navigation.show();
+        assert!(!files.upload.is_sensitive());
+        assert!(!files.queue_upload(vec!["/tmp/file".into()], "/remote".into()));
+        files.ready.set(true);
+        files.directory_ready.set(true);
+        files.directory.replace("/remote/outputs".into());
+        files.path.set_text("/remote/outputs");
+        files.status.set_text("0 items");
+        files.update_download_actions();
+        assert!(
+            gtk::IconTheme::default()
+                .unwrap()
+                .has_icon("go-up-symbolic")
+        );
+        assert!(files.upload.is_sensitive());
+        assert!(!files.download.is_sensitive());
+        assert!(
+            files
+                .upload_hint
+                .text()
+                .contains("UI fixture:/remote/outputs")
+        );
+        for widget in [
+            files.root.clone().upcast::<gtk::Widget>(),
+            files.tree.clone().upcast(),
+        ] {
+            assert!(
+                widget
+                    .drag_dest_get_target_list()
+                    .unwrap()
+                    .find(&gdk::Atom::intern("text/uri-list"))
+                    .is_some()
+            );
+        }
+        let observed = Rc::new(Cell::new(false));
+        let result = observed.clone();
+        glib::idle_add_local_once(move || {
+            for window in gtk::Window::list_toplevels() {
+                if let Ok(dialog) = window.downcast::<gtk::FileChooserDialog>()
+                    && dialog.title().as_deref() == Some("Upload files to the server")
+                {
+                    result.set(
+                        dialog.action() == gtk::FileChooserAction::Open
+                            && dialog.selects_multiple()
+                            && dialog.is_local_only()
+                            && dialog
+                                .extra_widget()
+                                .and_then(|w| w.downcast::<gtk::Label>().ok())
+                                .is_some_and(|label| label.text().contains("/remote/outputs")),
+                    );
+                    dialog.response(gtk::ResponseType::Cancel);
+                }
+            }
+        });
+        files.upload.emit_clicked();
+        assert!(observed.get());
+        assert!(files.upload_job.borrow().is_none());
+
+        let plan = UploadPlan {
+            directory: "/remote/outputs".into(),
+            files: vec![itda::transport::UploadFile {
+                local: "/tmp/sim2real_fail.MOV".into(),
+                remote: "/remote/outputs/sim2real_fail.MOV".into(),
+                name: "sim2real_fail.MOV".into(),
+                replace: true,
+            }],
+        };
+        for accept in [false, true] {
+            glib::idle_add_local_once(move || {
+                for window in gtk::Window::list_toplevels() {
+                    if let Ok(dialog) = window.downcast::<gtk::MessageDialog>()
+                        && dialog.get_visible()
+                        && dialog
+                            .secondary_text()
+                            .is_some_and(|text| text.contains("sim2real_fail.MOV"))
+                    {
+                        dialog.response(if accept {
+                            gtk::ResponseType::Accept
+                        } else {
+                            gtk::ResponseType::Cancel
+                        });
+                    }
+                }
+            });
+            assert_eq!(files.confirm_upload(&plan), accept);
+        }
+        let job = files.session.job();
+        files.upload_job.replace(Some(job.clone()));
+        files.upload_generation.set(7);
+        files.progress.show();
+        files.update_download_actions();
+        files
+            .send
+            .send(Event::UploadProgress(
+                7,
+                0,
+                2,
+                "sim2real_fail.MOV".into(),
+                50,
+                100,
+            ))
+            .unwrap();
+        files.poll();
+        assert_eq!(files.progress.fraction(), 0.25);
+        assert!(!files.upload.is_sensitive() && !files.download.is_sensitive());
+        assert!(files.cancel.is_sensitive());
+        assert!(!files.queue_upload(vec!["/tmp/another".into()], "/remote".into()));
+        settle();
+        snapshot(&window, "upload-active-700px.png");
+        files.cancel.emit_clicked();
+        assert!(job.check().is_err());
+        files.directory.replace("/remote/another-folder".into());
+        files.path.set_text("/remote/another-folder");
+        files
+            .send
+            .send(Event::Uploaded(
+                7,
+                "/remote/outputs".into(),
+                1,
+                2,
+                Err("Cancelled".into()),
+            ))
+            .unwrap();
+        files.poll();
+        assert!(files.upload.is_sensitive());
+        assert!(!files.progress.get_visible() && !files.cancel.get_visible());
+        assert!(files.download_status.text().contains("Uploaded 1 of 2"));
+        assert!(files.download_status.text().contains("/remote/outputs"));
+        assert_eq!(*files.directory.borrow(), "/remote/another-folder");
+        assert!(files.list_job.borrow().is_none());
+        let status = files.download_status.text();
+        files
+            .send
+            .send(Event::UploadProgress(7, 1, 2, "stale".into(), 100, 100))
+            .unwrap();
+        files.poll();
+        assert_eq!(files.download_status.text(), status);
+        files.directory_ready.set(false);
+        files.update_download_actions();
+        assert!(!files.upload.is_sensitive());
+        files.directory_ready.set(true);
+        files.update_download_actions();
+        window.resize(420, 420);
+        settle();
+        assert!(
+            window.allocated_width() <= 422,
+            "Transfer actions must fit at 420px"
+        );
+        snapshot(&window, "upload-complete-420px.png");
+        let job = files.session.job();
+        files.upload_job.replace(Some(job.clone()));
+        files.set_ready(false);
+        assert!(job.check().is_err());
+        assert!(!files.upload.is_sensitive());
+        files.shutdown();
+        window.close();
     }
 }

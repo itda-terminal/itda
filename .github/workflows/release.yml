@@ -1,0 +1,113 @@
+name: Release
+
+"on":
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release tag
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check tag, package version and main ancestry
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Use a numeric version tag such as v0.1.1."
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          manifest_version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' rust/Cargo.toml)"
+          if [[ "$version" != "$manifest_version" ]]; then
+            echo "::error::Tag $RELEASE_TAG does not match Cargo.toml version $manifest_version."
+            exit 1
+          fi
+          git merge-base --is-ancestor HEAD origin/main
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$version" == 0.* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Verify and build
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  publish:
+    name: Publish the verified installer
+    needs: [validate, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the installer from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: itda-ubuntu-22.04-amd64
+          path: packages
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        working-directory: packages
+        run: |
+          package="itda_${VERSION}_amd64.deb"
+          sha256sum -c "$package.sha256"
+          test "$(dpkg-deb -f "$package" Version)" = "$VERSION"
+          test "$(dpkg-deb -f "$package" Architecture)" = amd64
+          cat > release-notes.txt <<EOF
+          Your remote workspace, connected.
+
+          Native Rust SSH terminals, remote files, media previews, port forwarding and NVIDIA GPU monitoring.
+
+          ## Install
+
+          Built for **Ubuntu 22.04 amd64**. Download the installer and checksum into the same directory:
+
+          \`\`\`bash
+          sha256sum -c $package.sha256
+          sudo apt install ./$package
+          \`\`\`
+
+          Launch **Itda / 잇다** from your application menu, or run \`itda\`. No Rust toolchain or Python runtime is needed to run the installed application.
+
+          ## Validation
+
+          Formatting, Clippy, unit/SFTP tests, the GTK test under Xvfb, release build and package installation checks passed on GitHub Actions before publication.
+
+          Itda is an early Linux desktop project. Other distributions and live remote-host behavior are not covered by this CI run. Third-party notices are included under \`/usr/share/doc/itda/\`; the project-wide license remains undecided.
+          EOF
+          args=(--repo "$GH_REPO" --verify-tag --title "Itda $VERSION" --notes-file release-notes.txt)
+          if [[ "$PRERELEASE" == true ]]; then
+            args+=(--prerelease)
+          fi
+          # Existing releases are never overwritten by a rerun.
+          gh release create "$RELEASE_TAG" "$package" "$package.sha256" "${args[@]}"
