@@ -28,6 +28,8 @@ Close the existing app before restarting, then reopen the video. This fixes miss
 
 The preview panel is shared by the Terminal and Files & Preview views. It starts hidden, opens on the right when a file is opened, and remembers its divider width within the workspace. Close it with **×** to stop playback, cancel pending preview loading, remove the temporary preview cache, and return the full width to the terminal or file browser. Ordinary downloads continue. Switching between Terminal and Files keeps a visible video playing; switching workspaces pauses it.
 
+In **Files & Preview**, click **Type** to sort files by extension, or **Modified** to see the most recently modified files first. Dates use your computer's local time. Click the same heading again to reverse the order or **Name** to return to alphabetical order. Folders stay at the top. The workspace keeps your sort order when you refresh or open another folder.
+
 ## Download a remote file
 
 1. Open a file from a terminal link or double-click it in **Files & Preview**.

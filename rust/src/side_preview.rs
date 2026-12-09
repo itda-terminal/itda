@@ -202,6 +202,7 @@ mod tests {
         // All GTK checks share this thread: GTK cannot be initialized on another test thread.
         crate::files::tests::download_actions_follow_their_file_and_fit_a_narrow_preview();
         crate::files::tests::upload_actions_choose_confirm_cancel_and_ignore_stale_events();
+        crate::files::tests::file_list_headers_sort_and_preserve_selection();
     }
 
     #[test]

@@ -7,12 +7,73 @@ use itda::{
 };
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    cmp::Reverse,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, mpsc},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+const FILE_INDEX: u32 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileOrder {
+    Name,
+    Type,
+    Modified,
+}
+
+fn file_type(file: &RemoteFile) -> String {
+    match file.attrs.permissions.map(|mode| mode & 0o170000) {
+        Some(0o040000) => "Folder".into(),
+        Some(0o120000) => "Symbolic link".into(),
+        Some(0o010000) => "FIFO".into(),
+        Some(0o140000) => "Socket".into(),
+        Some(0o020000) => "Character device".into(),
+        Some(0o060000) => "Block device".into(),
+        _ => Path::new(&file.name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| !ext.is_empty())
+            .map_or_else(|| "File".into(), str::to_uppercase),
+    }
+}
+
+fn modified_text(mtime: Option<u32>) -> glib::GString {
+    mtime
+        .and_then(|t| glib::DateTime::from_unix_local(i64::from(t)).ok())
+        .and_then(|date| date.format("%Y-%m-%d %H:%M").ok())
+        .unwrap_or_else(|| "Unknown".into())
+}
+
+fn sort_rows_by<K: Ord>(rows: &mut [(u32, &RemoteFile)], key: impl Fn(&RemoteFile) -> Option<K>) {
+    rows.sort_by_cached_key(|&(_, file)| {
+        let value = key(file);
+        (
+            !file.attrs.is_dir(),
+            value.is_none(),
+            value,
+            file.name.to_lowercase(),
+            file.name.as_str(),
+        )
+    });
+}
+
+impl FileOrder {
+    fn sort(self, rows: &mut [(u32, &RemoteFile)], descending: bool) {
+        match (self, descending) {
+            (Self::Name, false) => sort_rows_by(rows, |_| Some(())),
+            (Self::Name, true) => sort_rows_by(rows, |f| Some(Reverse(f.name.to_lowercase()))),
+            (Self::Type, false) => sort_rows_by(rows, |f| Some(file_type(f).to_lowercase())),
+            (Self::Type, true) => {
+                sort_rows_by(rows, |f| Some(Reverse(file_type(f).to_lowercase())))
+            }
+            (Self::Modified, false) => sort_rows_by(rows, |f| f.attrs.mtime),
+            (Self::Modified, true) => sort_rows_by(rows, |f| f.attrs.mtime.map(Reverse)),
+        }
+    }
+}
 
 enum Event {
     Selected(u64, RemoteFile, bool),
@@ -34,6 +95,7 @@ pub struct Files {
     path: gtk::Entry,
     tree: gtk::TreeView,
     store: gtk::ListStore,
+    order: Cell<(FileOrder, bool)>,
     status: gtk::Label,
     download_status: gtk::Label,
     download_name: RefCell<String>,
@@ -108,6 +170,8 @@ impl Files {
         let store = gtk::ListStore::new(&[
             String::static_type(),
             String::static_type(),
+            String::static_type(),
+            String::static_type(),
             u32::static_type(),
         ]);
         let tree = gtk::TreeView::with_model(&store);
@@ -116,18 +180,49 @@ impl Files {
         tree.set_enable_search(true);
         tree.set_search_column(0);
         tree.set_activate_on_single_click(false);
-        for (title, index) in [("Name", 0), ("Size", 1)] {
+        let mut sort_headers = Vec::new();
+        for (index, (title, order)) in [
+            ("Name", Some(FileOrder::Name)),
+            ("Type", Some(FileOrder::Type)),
+            ("Size", None),
+            ("Modified", Some(FileOrder::Modified)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let renderer = gtk::CellRendererText::new();
             let column = gtk::TreeViewColumn::new();
             column.set_title(title);
             gtk::prelude::TreeViewColumnExt::pack_start(&column, &renderer, true);
-            gtk::prelude::TreeViewColumnExt::add_attribute(&column, &renderer, "text", index);
+            gtk::prelude::TreeViewColumnExt::add_attribute(
+                &column,
+                &renderer,
+                "text",
+                index as i32,
+            );
             column.set_resizable(true);
             column.set_expand(index == 0);
             if index == 0 {
+                renderer.set_ellipsize(pango::EllipsizeMode::Middle);
                 column.set_min_width(120);
+            } else if order == Some(FileOrder::Type) {
+                renderer.set_ellipsize(pango::EllipsizeMode::End);
+                renderer.set_width_chars(8);
+                renderer.set_max_width_chars(16);
             }
             tree.append_column(&column);
+            if let Some(order) = order {
+                column.set_clickable(true);
+                column.set_sort_indicator(order == FileOrder::Name);
+                if let Some(button) = column.button() {
+                    button.set_tooltip_text(Some(match order {
+                        FileOrder::Name => "Sort by name",
+                        FileOrder::Type => "Sort by file type",
+                        FileOrder::Modified => "Sort by modification time (local time)",
+                    }));
+                }
+                sort_headers.push((column, order));
+            }
         }
         let scroll = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
@@ -235,6 +330,7 @@ impl Files {
             path,
             tree,
             store,
+            order: Cell::new((FileOrder::Name, false)),
             status,
             download_status,
             download_name: RefCell::new(String::new()),
@@ -267,6 +363,29 @@ impl Files {
             hidden,
             wanted: RefCell::new(None),
         });
+        for (header, order) in sort_headers {
+            let weak = Rc::downgrade(&f);
+            header.connect_clicked(move |header| {
+                if let Some(f) = weak.upgrade() {
+                    let (current, descending) = f.order.get();
+                    let descending = if current == order {
+                        !descending
+                    } else {
+                        order == FileOrder::Modified
+                    };
+                    f.order.set((order, descending));
+                    for column in f.tree.columns() {
+                        column.set_sort_indicator(column == *header);
+                    }
+                    header.set_sort_order(if descending {
+                        gtk::SortType::Descending
+                    } else {
+                        gtk::SortType::Ascending
+                    });
+                    f.sort_list();
+                }
+            });
+        }
         let weak = Rc::downgrade(&f);
         f.hidden.connect_toggled(move |_| {
             if let Some(f) = weak.upgrade() {
@@ -318,7 +437,7 @@ impl Files {
                     return;
                 }
                 if let Some((model, iter)) = selection.selected() {
-                    let index = model.value(&iter, 2).get::<u32>().unwrap_or(u32::MAX) as usize;
+                    let index = file_index(&model, &iter);
                     let file = f.entries.borrow().get(index).cloned();
                     f.selected.replace(file);
                 } else {
@@ -392,7 +511,7 @@ impl Files {
         let iter = self.store.iter(path)?;
         self.entries
             .borrow()
-            .get(self.store.value(&iter, 2).get::<u32>().unwrap_or(u32::MAX) as usize)
+            .get(file_index(&self.store, &iter))
             .cloned()
     }
     pub fn set_ready(self: &Rc<Self>, ready: bool) {
@@ -1056,6 +1175,20 @@ impl Files {
     pub fn idle(&self) -> bool {
         self.workers.borrow().iter().all(|w| w.is_finished())
     }
+    fn sort_list(&self) {
+        let entries = self.entries.borrow();
+        let mut rows = Vec::new();
+        self.store.foreach(|model, _, iter| {
+            rows.push((rows.len() as u32, &entries[file_index(model, iter)]));
+            false
+        });
+        if rows.len() > 1 {
+            let (order, descending) = self.order.get();
+            order.sort(&mut rows, descending);
+            let positions: Vec<_> = rows.into_iter().map(|(position, _)| position).collect();
+            self.store.reorder(&positions);
+        }
+    }
     fn render_list(&self) {
         self.updating.set(true);
         let wanted = self
@@ -1065,10 +1198,17 @@ impl Files {
             .or_else(|| self.selected.borrow().as_ref().map(|f| f.path.clone()));
         self.store.clear();
         self.selected.borrow_mut().take();
-        for (i, file) in self.entries.borrow().iter().enumerate() {
-            if file.name.starts_with('.') && !self.hidden.is_active() {
-                continue;
-            }
+        let entries = self.entries.borrow();
+        let show_hidden = self.hidden.is_active();
+        let mut rows: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| show_hidden || !file.name.starts_with('.'))
+            .map(|(i, file)| (i as u32, file))
+            .collect();
+        let (order, descending) = self.order.get();
+        order.sort(&mut rows, descending);
+        for (index, file) in rows {
             let iter = self.store.insert_with_values(
                 None,
                 &[
@@ -1080,15 +1220,17 @@ impl Files {
                             file.name
                         ),
                     ),
+                    (1, &file_type(file)),
                     (
-                        1,
+                        2,
                         &if file.attrs.is_dir() {
                             "—".into()
                         } else {
                             transport::display_size(file.attrs.size)
                         },
                     ),
-                    (2, &(i as u32)),
+                    (3, &modified_text(file.attrs.mtime)),
+                    (FILE_INDEX, &index),
                 ],
             );
             if wanted.as_deref() == Some(&file.path) {
@@ -1110,6 +1252,13 @@ impl Drop for Files {
         self.shutdown();
         self.join();
     }
+}
+
+fn file_index(model: &impl IsA<gtk::TreeModel>, iter: &gtk::TreeIter) -> usize {
+    model
+        .value(iter, FILE_INDEX as i32)
+        .get::<u32>()
+        .expect("file list index") as usize
 }
 
 fn local_drop_paths(uris: &[glib::GString]) -> Result<Vec<PathBuf>> {
@@ -1144,6 +1293,37 @@ pub(crate) mod tests {
     use super::*;
     use itda::{hosts::Host, transport::Attrs};
 
+    fn file(name: &str, mode: u32, mtime: Option<u32>) -> RemoteFile {
+        RemoteFile {
+            name: name.into(),
+            path: format!("/remote/{name}"),
+            attrs: Attrs {
+                size: Some(4096),
+                permissions: Some(mode),
+                mtime,
+            },
+        }
+    }
+
+    #[test]
+    fn file_list_metadata_uses_extensions_and_local_modification_time() {
+        assert_eq!(file_type(&file("plot.PnG", 0o100644, None)), "PNG");
+        assert_eq!(file_type(&file("plots.v2", 0o040755, None)), "Folder");
+        assert_eq!(
+            file_type(&file("link.png", 0o120777, None)),
+            "Symbolic link"
+        );
+        for name in ["README", ".env", "report."] {
+            assert_eq!(file_type(&file(name, 0o100644, None)), "File");
+        }
+        let local = glib::DateTime::from_local(2026, 9, 15, 14, 30, 59.).unwrap();
+        assert_eq!(
+            modified_text(Some(local.to_unix() as u32)),
+            "2026-09-15 14:30"
+        );
+        assert_eq!(modified_text(None), "Unknown");
+    }
+
     #[test]
     fn dropped_uris_preserve_names_and_reject_nonlocal_sources() {
         let name = PathBuf::from("/tmp/영상 with spaces;$.MOV");
@@ -1174,10 +1354,16 @@ pub(crate) mod tests {
         }
     }
 
-    fn snapshot(window: &gtk::Window, name: &str) {
+    fn save_snapshot(name: &str, capture: impl FnOnce() -> gdk_pixbuf::Pixbuf) {
         if let Some(directory) = std::env::var_os("ITDA_UI_SCREENSHOTS") {
             let directory = std::path::PathBuf::from(directory);
             std::fs::create_dir_all(&directory).unwrap();
+            capture().savev(directory.join(name), "png", &[]).unwrap();
+        }
+    }
+
+    fn snapshot(window: &gtk::Window, name: &str) {
+        save_snapshot(name, || {
             // Render GTK's current widget tree; an Xvfb window buffer can lag after dialogs.
             let width = window.allocated_width();
             let height = window.allocated_height();
@@ -1185,11 +1371,8 @@ pub(crate) mod tests {
                 gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, width, height)
                     .unwrap();
             window.draw(&gtk::cairo::Context::new(&surface).unwrap());
-            gdk::pixbuf_get_from_surface(&surface, 0, 0, width, height)
-                .unwrap()
-                .savev(directory.join(name), "png", &[])
-                .unwrap();
-        }
+            gdk::pixbuf_get_from_surface(&surface, 0, 0, width, height).unwrap()
+        });
     }
 
     fn assert_download_target(button: &gtk::Button, expected: &str) {
@@ -1197,7 +1380,10 @@ pub(crate) mod tests {
         let result = observed.clone();
         glib::idle_add_local_once(move || {
             for window in gtk::Window::list_toplevels() {
-                if let Ok(dialog) = window.downcast::<gtk::FileChooserDialog>() {
+                if let Ok(dialog) = window.downcast::<gtk::FileChooserDialog>()
+                    && dialog.get_visible()
+                    && dialog.action() == gtk::FileChooserAction::Save
+                {
                     result.replace(dialog.current_name().map(|name| name.to_string()));
                     dialog.response(gtk::ResponseType::Cancel);
                 }
@@ -1205,6 +1391,125 @@ pub(crate) mod tests {
         });
         button.emit_clicked();
         assert_eq!(observed.borrow().as_deref(), Some(expected));
+    }
+
+    pub(crate) fn file_list_headers_sort_and_preserve_selection() {
+        let window = gtk::OffscreenWindow::new();
+        window.set_default_size(420, 320);
+        let files = Files::new(
+            window.upcast_ref(),
+            Session::new(Host::new("Files", "itda-ui-test.invalid")).unwrap(),
+        );
+        window.add(&files.root);
+        window.show_all();
+        files.ready.set(true);
+        let listing = vec![
+            file("run.csv", 0o100644, Some(1_750_000_001)),
+            file("notes.TXT", 0o100644, Some(1_750_000_002)),
+            file("A.CSV", 0o100644, Some(1_750_000_001)),
+            file("README", 0o100644, None),
+            file("plots.v2", 0o040755, None),
+            file(".env", 0o100644, Some(0)),
+        ];
+        let refresh = || {
+            files
+                .send
+                .send(Event::Listing(0, Ok(("/remote".into(), listing.clone()))))
+                .unwrap();
+            files.poll();
+        };
+        let names = || {
+            let mut names = Vec::new();
+            files.store.foreach(|_, path, _| {
+                names.push(files.file_at(path).unwrap().name);
+                false
+            });
+            names
+        };
+        refresh();
+        assert_eq!(
+            names(),
+            ["plots.v2", "A.CSV", "notes.TXT", "README", "run.csv"]
+        );
+        files
+            .tree
+            .selection()
+            .select_path(&gtk::TreePath::from_indicesv(&[2]));
+        let name = files.tree.column(0).unwrap();
+        let kind = files.tree.column(1).unwrap();
+        let modified = files.tree.column(3).unwrap();
+        let click = |column: &gtk::TreeViewColumn| {
+            let button = column.button().unwrap().downcast::<gtk::Button>().unwrap();
+            assert!(button.is_mapped() && button.is_sensitive());
+            button.emit_clicked();
+        };
+        settle();
+        click(&kind);
+        assert!(kind.is_sort_indicator() && !name.is_sort_indicator());
+        assert_eq!(
+            names(),
+            ["plots.v2", "A.CSV", "run.csv", "README", "notes.TXT"]
+        );
+        assert_download_target(&files.download, "notes.TXT");
+        click(&kind);
+        assert_eq!(
+            names(),
+            ["plots.v2", "notes.TXT", "README", "A.CSV", "run.csv"]
+        );
+        click(&modified);
+        assert_eq!(modified.sort_order(), gtk::SortType::Descending);
+        assert_eq!(
+            names(),
+            ["plots.v2", "notes.TXT", "A.CSV", "run.csv", "README"]
+        );
+        click(&modified);
+        assert_eq!(
+            names(),
+            ["plots.v2", "A.CSV", "run.csv", "notes.TXT", "README"]
+        );
+        files.hidden.set_active(true);
+        refresh();
+        assert_eq!(
+            names(),
+            [
+                "plots.v2",
+                ".env",
+                "A.CSV",
+                "run.csv",
+                "notes.TXT",
+                "README"
+            ]
+        );
+        let (model, selected) = files.tree.selection().selected().unwrap();
+        assert_eq!(
+            model.value(&selected, 0).get::<String>().unwrap(),
+            "notes.TXT"
+        );
+        assert_eq!(model.value(&selected, 1).get::<String>().unwrap(), "TXT");
+        assert_eq!(
+            model.value(&selected, 3).get::<String>().unwrap(),
+            modified_text(listing[1].attrs.mtime).as_str()
+        );
+        assert_eq!(
+            files.selected.borrow().as_ref().unwrap().path,
+            "/remote/notes.TXT"
+        );
+        settle();
+        save_snapshot("file-list-modified-420px.png", || window.pixbuf().unwrap());
+        click(&name);
+        assert_eq!(
+            names(),
+            [
+                "plots.v2",
+                ".env",
+                "A.CSV",
+                "notes.TXT",
+                "README",
+                "run.csv"
+            ]
+        );
+        files.shutdown();
+        window.close();
     }
 
     // Called by the single ignored GTK test, after GTK is initialized on its thread.
@@ -1236,18 +1541,13 @@ pub(crate) mod tests {
         window.show_all();
         files.preview_panel.show();
         files.ready.set(true); // Fixture events below never start an SSH connection.
-        let file = |name: &str, permissions| RemoteFile {
-            name: name.into(),
-            path: format!("/remote/{name}"),
-            attrs: Attrs {
-                size: Some(4096),
-                permissions: Some(permissions),
-                ..Attrs::default()
-            },
-        };
-        let previewed = file("experiment-results-with-a-long-filename.txt", 0o100644);
-        let selected = file("another-file.txt", 0o100644);
-        let folder = file("results", 0o040755);
+        let previewed = file(
+            "experiment-results-with-a-long-filename.txt",
+            0o100644,
+            None,
+        );
+        let selected = file("another-file.txt", 0o100644, None);
+        let folder = file("results", 0o040755, None);
         files
             .entries
             .replace(vec![previewed.clone(), selected.clone(), folder]);
@@ -1322,7 +1622,7 @@ pub(crate) mod tests {
         files
             .tree
             .selection()
-            .select_path(&gtk::TreePath::from_indicesv(&[2]));
+            .select_path(&gtk::TreePath::from_indicesv(&[0]));
         preview_cancel.emit_clicked();
         assert!(job.check().is_err());
         files
